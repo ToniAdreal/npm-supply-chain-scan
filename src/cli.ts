@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  exitCodeFor,
+  renderHumanReport,
+  renderJsonReport,
+  scanProject,
+  type RegistryMetadata,
+  type ScanInput,
+  type Severity,
+} from "./scan.js";
+
+export interface CliIo {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}
+
+const SEVERITIES: readonly string[] = ["high", "medium", "low", "info"];
+
+function readJson(path: string): unknown {
+  return JSON.parse(readFileSync(path, "utf8")) as unknown;
+}
+
+/** Read node_modules package.json files (top level and one scope deep). */
+export function readInstalledPackages(dir: string): Record<string, unknown> {
+  const root = join(dir, "node_modules");
+  const out: Record<string, unknown> = {};
+  if (!existsSync(root)) return out;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith("@")) {
+      const scopeDir = join(root, entry.name);
+      for (const inner of readdirSync(scopeDir, { withFileTypes: true })) {
+        if (!inner.isDirectory()) continue;
+        const pkgPath = join(scopeDir, inner.name, "package.json");
+        if (existsSync(pkgPath)) out[`${entry.name}/${inner.name}`] = readJson(pkgPath);
+      }
+    } else if (!entry.name.startsWith(".")) {
+      const pkgPath = join(root, entry.name, "package.json");
+      if (existsSync(pkgPath)) out[entry.name] = readJson(pkgPath);
+    }
+  }
+  return out;
+}
+
+interface RegistryDoc {
+  maintainers?: { name?: string }[];
+  repository?: { url?: string } | string;
+  time?: Record<string, string>;
+  "dist-tags"?: { latest?: string };
+}
+
+/** Fetch registry metadata for one package. Online mode only. */
+export async function fetchMetadata(
+  name: string,
+  fetchImpl: typeof fetch,
+): Promise<RegistryMetadata> {
+  const res = await fetchImpl(`https://registry.npmjs.org/${encodeURIComponent(name)}`);
+  if (!res.ok) throw new Error(`registry lookup for ${name} failed: HTTP ${res.status}`);
+  const doc = (await res.json()) as RegistryDoc;
+  const meta: RegistryMetadata = {};
+  if (Array.isArray(doc.maintainers)) {
+    meta.maintainers = doc.maintainers.map((m) => m.name ?? "unknown");
+  }
+  if (typeof doc.repository === "string") meta.repository = doc.repository;
+  else if (doc.repository?.url) meta.repository = doc.repository.url;
+  else meta.repository = null;
+  const created = doc.time?.["created"];
+  if (created) meta.publishedAt = created;
+  return meta;
+}
+
+export interface ParsedArgs {
+  dir: string;
+  json: boolean;
+  online: boolean;
+  failOn: Severity;
+}
+
+export function parseArgs(argv: readonly string[]): ParsedArgs {
+  let dir = ".";
+  let json = false;
+  let online = false;
+  let failOn: Severity = "high";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    if (arg === "--json") json = true;
+    else if (arg === "--online") online = true;
+    else if (arg === "--fail-on") {
+      const value = argv[++i] ?? "";
+      if (!SEVERITIES.includes(value)) {
+        throw new Error(`--fail-on expects one of ${SEVERITIES.join("/")}, got "${value}"`);
+      }
+      failOn = value as Severity;
+    } else if (arg.startsWith("--fail-on=")) {
+      const value = arg.slice("--fail-on=".length);
+      if (!SEVERITIES.includes(value)) {
+        throw new Error(`--fail-on expects one of ${SEVERITIES.join("/")}, got "${value}"`);
+      }
+      failOn = value as Severity;
+    } else if (arg.startsWith("--")) {
+      throw new Error(`unknown flag: ${arg}`);
+    } else {
+      dir = arg;
+    }
+  }
+  return { dir, json, online, failOn };
+}
+
+export const USAGE =
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info]";
+
+/**
+ * Run the CLI. Returns the process exit code instead of calling
+ * process.exit, so tests can drive it in-process.
+ * Exit codes: 0 = no finding at/above --fail-on, 1 = findings, 2 = usage/IO error.
+ */
+export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(argv);
+  } catch (err) {
+    io.stderr(`${err instanceof Error ? err.message : String(err)}\n${USAGE}\n`);
+    return 2;
+  }
+  const lockPath = join(args.dir, "package-lock.json");
+  const pkgPath = join(args.dir, "package.json");
+  if (!existsSync(lockPath)) {
+    io.stderr(`no package-lock.json in ${args.dir}\n`);
+    return 2;
+  }
+  try {
+    const input: ScanInput = {
+      lockfile: readJson(lockPath),
+      installedPackages: readInstalledPackages(args.dir),
+      options: io.now ? { now: io.now } : {},
+    };
+    if (existsSync(pkgPath)) input.packageJson = readJson(pkgPath);
+    if (args.online) {
+      const fetchImpl = io.fetchImpl ?? fetch;
+      const metadata: Record<string, RegistryMetadata> = {};
+      const lock = input.lockfile as { packages?: Record<string, unknown> };
+      const names = new Set<string>();
+      for (const path of Object.keys(lock.packages ?? {})) {
+        const idx = path.lastIndexOf("node_modules/");
+        if (idx !== -1) names.add(path.slice(idx + "node_modules/".length));
+      }
+      for (const name of names) {
+        metadata[name] = await fetchMetadata(name, fetchImpl);
+      }
+      input.metadata = metadata;
+    }
+    const report = scanProject(input);
+    io.stdout(`${args.json ? renderJsonReport(report) : renderHumanReport(report)}\n`);
+    return exitCodeFor(report, args.failOn);
+  } catch (err) {
+    io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+}
+
+const invokedAsScript =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (invokedAsScript) {
+  const code = await runCli(process.argv.slice(2), {
+    stdout: (t) => process.stdout.write(t),
+    stderr: (t) => process.stderr.write(t),
+  });
+  process.exit(code);
+}
