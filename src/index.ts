@@ -10,6 +10,7 @@ export {
   typosquatMatch,
   type Finding,
   type LockEntry,
+  type ProvenanceMetadata,
   type RegistryMetadata,
   type RuleId,
   type ScanInput,
@@ -20,3 +21,16 @@ export {
 } from "./scan.js";
 export { POPULAR_PACKAGES, POPULAR_SCOPED_PACKAGES } from "./popular.js";
 export { parseArgs, runCli, fetchMetadata, readInstalledPackages, USAGE, type CliIo, type ParsedArgs } from "./cli.js";
+export {
+  evaluateLicense,
+  isCopyleftLicense,
+  isKnownLicense,
+  normalizeRepositoryRef,
+  parseLicensePolicy,
+  parseSpdxExpression,
+  type CopyleftAction,
+  type LicensePolicy,
+  type LicenseVerdict,
+  type LicenseVerdictStatus,
+  type UnknownLicenseAction,
+} from "./policy.js";

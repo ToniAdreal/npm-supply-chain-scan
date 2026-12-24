@@ -11,6 +11,7 @@ import {
   type ScanInput,
   type Severity,
 } from "./scan.js";
+import { parseLicensePolicy } from "./policy.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -52,6 +53,11 @@ interface RegistryDoc {
   repository?: { url?: string } | string;
   time?: Record<string, string>;
   "dist-tags"?: { latest?: string };
+  versions?: Record<string, {
+    license?: string;
+    _npmUser?: { name?: string };
+    dist?: { attestations?: unknown };
+  }>;
 }
 
 /** Fetch registry metadata for one package. Online mode only. */
@@ -71,6 +77,21 @@ export async function fetchMetadata(
   else meta.repository = null;
   const created = doc.time?.["created"];
   if (created) meta.publishedAt = created;
+  const latest = doc["dist-tags"]?.latest;
+  const versionDoc = latest ? doc.versions?.[latest] : undefined;
+  if (versionDoc) {
+    meta.license = typeof versionDoc.license === "string" && versionDoc.license.length > 0
+      ? versionDoc.license
+      : null;
+    // Presence of dist.attestations is the registry's provenance signal.
+    // The attestation bundle itself is not fetched or verified here.
+    meta.provenance = versionDoc.dist?.attestations
+      ? {
+          attested: true,
+          ...(versionDoc._npmUser?.name ? { publisher: versionDoc._npmUser.name } : {}),
+        }
+      : null;
+  }
   return meta;
 }
 
@@ -79,6 +100,8 @@ export interface ParsedArgs {
   json: boolean;
   online: boolean;
   failOn: Severity;
+  policyPath?: string;
+  requireProvenance: boolean;
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -86,10 +109,22 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let json = false;
   let online = false;
   let failOn: Severity = "high";
+  let policyPath: string | undefined;
+  let requireProvenance = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
     if (arg === "--json") json = true;
     else if (arg === "--online") online = true;
+    else if (arg === "--require-provenance") requireProvenance = true;
+    else if (arg === "--policy") {
+      const value = argv[++i] ?? "";
+      if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
+      policyPath = value;
+    } else if (arg.startsWith("--policy=")) {
+      const value = arg.slice("--policy=".length);
+      if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
+      policyPath = value;
+    }
     else if (arg === "--fail-on") {
       const value = argv[++i] ?? "";
       if (!SEVERITIES.includes(value)) {
@@ -108,11 +143,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       dir = arg;
     }
   }
-  return { dir, json, online, failOn };
+  const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance };
+  if (policyPath !== undefined) parsed.policyPath = policyPath;
+  return parsed;
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -140,6 +177,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       options: io.now ? { now: io.now } : {},
     };
     if (existsSync(pkgPath)) input.packageJson = readJson(pkgPath);
+    if (args.policyPath !== undefined) {
+      // Malformed policy files fail closed (exit 2), never scan ungated.
+      input.options = { ...input.options, licensePolicy: parseLicensePolicy(readJson(args.policyPath)) };
+    }
+    if (args.requireProvenance) {
+      input.options = { ...input.options, requireProvenance: true };
+    }
     if (args.online) {
       const fetchImpl = io.fetchImpl ?? fetch;
       const metadata: Record<string, RegistryMetadata> = {};

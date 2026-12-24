@@ -1,4 +1,10 @@
 import { POPULAR_PACKAGES, POPULAR_SCOPED_PACKAGES } from "./popular.js";
+import {
+  evaluateLicense,
+  normalizeRepositoryRef,
+  parseLicensePolicy,
+  type LicensePolicy,
+} from "./policy.js";
 
 export type Severity = "high" | "medium" | "low" | "info";
 
@@ -17,7 +23,12 @@ export type RuleId =
   | "single-maintainer"
   | "missing-integrity"
   | "non-registry-source"
-  | "lockfile-drift";
+  | "lockfile-drift"
+  | "missing-provenance"
+  | "provenance-mismatch"
+  | "license-denied"
+  | "license-unknown"
+  | "license-copyleft";
 
 export interface Finding {
   ruleId: RuleId;
@@ -38,6 +49,15 @@ export interface LockEntry {
   dev: boolean;
 }
 
+export interface ProvenanceMetadata {
+  /** Whether the registry declares a provenance attestation for this version. */
+  attested: boolean;
+  /** Publisher identity as declared by the registry, when known. */
+  publisher?: string;
+  /** Source repository named by the attestation, when known. */
+  sourceRepository?: string;
+}
+
 export interface RegistryMetadata {
   /** Repository URL/string as declared by the package; null means explicitly none. */
   repository?: string | null;
@@ -45,6 +65,10 @@ export interface RegistryMetadata {
   /** ISO timestamp the package (or this version) was first published. */
   publishedAt?: string;
   scripts?: Record<string, string>;
+  /** Declared license expression (SPDX subset); null means explicitly none. */
+  license?: string | null;
+  /** Provenance attestation signal; null means explicitly none declared. */
+  provenance?: ProvenanceMetadata | null;
 }
 
 export interface ScanOptions {
@@ -56,6 +80,17 @@ export interface ScanOptions {
   newPackageDays?: number;
   popularPackages?: readonly string[];
   popularScopedPackages?: readonly string[];
+  /**
+   * License policy gate. When set, every package with a metadata source
+   * (installed package.json or registry metadata) is evaluated against
+   * it; malformed policies throw instead of silently disabling the gate.
+   */
+  licensePolicy?: LicensePolicy;
+  /**
+   * Flag packages with no declared provenance attestation. Defaults to
+   * the license policy's `requireProvenance`, then false.
+   */
+  requireProvenance?: boolean;
 }
 
 export interface ScanInput {
@@ -238,6 +273,21 @@ function repositoryOf(pkg: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function licenseOf(pkg: Record<string, unknown>): string | undefined {
+  const license = pkg["license"];
+  if (typeof license === "string" && license.length > 0) return license;
+  if (isRecord(license)) return asString(license["type"]);
+  const licenses = pkg["licenses"];
+  if (Array.isArray(licenses)) {
+    const ids = licenses
+      .map((item) => (typeof item === "string" ? item : isRecord(item) ? asString(item["type"]) : undefined))
+      .filter((id): id is string => id !== undefined);
+    if (ids.length === 1) return ids[0];
+    if (ids.length > 1) return `(${ids.join(" OR ")})`;
+  }
+  return undefined;
+}
+
 function maintainerCount(meta: RegistryMetadata): number | undefined {
   if (typeof meta.maintainers === "number") return meta.maintainers;
   if (Array.isArray(meta.maintainers)) return meta.maintainers.length;
@@ -259,6 +309,12 @@ function finding(
 /** Scan one project's manifests. Pure: no filesystem or network access. */
 export function scanProject(input: ScanInput): ScanReport {
   const options = input.options ?? {};
+  // A malformed policy fails closed here too, not only in the CLI file
+  // loader: silently ignoring a typo'd gate would report a clean scan.
+  const licensePolicy = options.licensePolicy === undefined
+    ? undefined
+    : parseLicensePolicy(options.licensePolicy);
+  const requireProvenance = options.requireProvenance ?? licensePolicy?.requireProvenance ?? false;
   const now = options.now ?? new Date();
   const newPackageDays = options.newPackageDays ?? 30;
   // Validate manifest shapes up front: malformed input fails closed with a
@@ -359,6 +415,70 @@ export function scanProject(input: ScanInput): ScanReport {
           ? `${entry.name} resolves over plain HTTP; the tarball can be modified in transit.`
           : `${entry.name} resolves from a non-registry source (${entry.resolved.split(":")[0]}:), outside registry immutability.`,
       ));
+    }
+    // Rule: provenance attestation signal. This checks declared metadata
+    // (attestation present, source repository consistent with the declared
+    // repository); it does not verify the attestation bundle itself.
+    const provenance = meta?.provenance ?? undefined;
+    if (requireProvenance && provenance?.attested !== true) {
+      findings.push(finding(
+        "missing-provenance", "medium", entry,
+        meta === undefined
+          ? "no registry metadata, so no provenance attestation is declared"
+          : "registry metadata declares no provenance attestation",
+        `${entry.name} has no provenance attestation tying the tarball to a source repository and build.`,
+      ));
+    }
+    if (provenance?.attested && provenance.sourceRepository && repo) {
+      const attestedRepo = normalizeRepositoryRef(provenance.sourceRepository);
+      const declaredRepo = normalizeRepositoryRef(repo);
+      if (declaredRepo !== undefined && attestedRepo !== declaredRepo) {
+        findings.push(finding(
+          "provenance-mismatch", "high", entry,
+          `attestation source: ${provenance.sourceRepository}; declared repository: ${repo}` +
+            (provenance.publisher ? `; publisher: ${provenance.publisher}` : ""),
+          `${entry.name} was attested from a different repository than the one it declares; verify which source actually built this tarball.`,
+        ));
+      }
+    }
+
+    // Rule: license policy gate (opt-in via options.licensePolicy).
+    if (licensePolicy !== undefined && (installedPkg !== undefined || meta !== undefined)) {
+      const expression = (installedPkg ? licenseOf(installedPkg) : undefined) ??
+        (typeof meta?.license === "string" && meta.license.length > 0 ? meta.license : undefined);
+      if (expression === undefined) {
+        findings.push(finding(
+          "license-unknown", licensePolicy.unknown === "deny" ? "high" : "medium", entry,
+          "no license declared in package metadata",
+          `${entry.name} declares no license, so the license policy cannot pass it.`,
+        ));
+      } else {
+        const verdict = evaluateLicense(expression, licensePolicy);
+        if (verdict.status === "denied") {
+          findings.push(finding(
+            "license-denied", "high", entry,
+            `license: ${expression} — ${verdict.reasons.join("; ")}`,
+            `${entry.name} is licensed under terms the policy rejects (${expression}).`,
+          ));
+        } else if (verdict.status === "unknown") {
+          findings.push(finding(
+            "license-unknown", licensePolicy.unknown === "deny" ? "high" : "medium", entry,
+            `license: ${expression} — ${verdict.reasons.join("; ")}`,
+            `${entry.name} declares a license the policy cannot recognize (${expression}); a human should read it.`,
+          ));
+        } else {
+          const copyleft = verdict.unavoidableCopyleft.filter(
+            (id) => !(licensePolicy.allow ?? []).includes(id),
+          );
+          if (copyleft.length > 0 && (licensePolicy.copyleft ?? "warn") === "warn") {
+            findings.push(finding(
+              "license-copyleft", "low", entry,
+              `license: ${expression} (copyleft: ${copyleft.join(", ")})`,
+              `${entry.name} carries copyleft terms (${copyleft.join(", ")}); confirm they fit how this project is distributed.`,
+            ));
+          }
+        }
+      }
     }
   }
 

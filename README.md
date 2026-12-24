@@ -1,6 +1,6 @@
 # npm-supply-chain-scan
 
-A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources.
+A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals and SPDX license-policy checks.
 
 It is a heuristic signal scanner, not a vulnerability database. It does not replace `npm audit`; it answers a different question: "does anything in this dependency tree look like the shape of a supply-chain attack, and what is the evidence?"
 
@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 14 tests, all green
+npm test        # 26 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -22,6 +22,8 @@ node dist/src/cli.js /path/to/project            # human-readable report
 node dist/src/cli.js /path/to/project --json     # machine-readable report
 node dist/src/cli.js /path/to/project --online   # also fetch registry metadata
 node dist/src/cli.js /path/to/project --fail-on medium
+node dist/src/cli.js /path/to/project --policy policy.json   # SPDX license gate
+node dist/src/cli.js /path/to/project --online --require-provenance
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -53,8 +55,32 @@ The same CLI pointed at this repository itself reports `findings: 0` over its 24
 | `new-package` | medium | first published less than 30 days before the scan (needs metadata) | publish timestamp and age in days |
 | `single-maintainer` | low | exactly one maintainer (needs metadata) | maintainer count |
 | `missing-repository` | low | no `repository` field where a metadata source would declare one | the missing field |
+| `license-denied` | high | declared license expression fails the policy (deny list, allow-list miss, or denied copyleft) | the expression and the deciding reason per term |
+| `license-unknown` | medium (high when policy `unknown` is `"deny"`) | license id not recognized, expression outside the supported SPDX subset, or no license declared under a policy | the expression and why it could not be recognized |
+| `license-copyleft` | low | copyleft terms apply on every choosable branch and policy `copyleft` is `"warn"` (the default) | the expression and copyleft ids |
+| `missing-provenance` | medium | provenance required (`--require-provenance` or policy) but no attestation is declared | whether metadata was absent or declared none |
+| `provenance-mismatch` | high | attestation source repository differs from the declared repository | both repositories and the publisher, quoted |
 
 Every finding carries an `evidence` string quoting the concrete input that triggered it, so a human can re-check the signal instead of trusting the tool.
+
+## Provenance and license policy
+
+Two opt-in gates cover the release-integrity side of the tree.
+
+**License policy.** Pass `--policy policy.json` (or `options.licensePolicy` in the library) with any of `allow`, `deny`, `unknown` (`"allow" | "warn" | "deny"`, default `"warn"`), `copyleft` (same actions, default `"warn"`), and `requireProvenance`. Declared licenses are read from the installed `package.json` (`license` string, `{ "type": … }` object, or the legacy `licenses` array, treated as an OR choice) or from registry metadata. Expressions use a deliberate SPDX subset — ids combined with `AND` / `OR` and parentheses, `AND` binding tighter — evaluated with real choice semantics: `(MIT OR GPL-3.0-only)` passes a policy that denies `GPL-3.0-only`, because the licensee can choose MIT, while `MIT AND GPL-3.0-only` fails it. Copyleft ids (GPL/LGPL/AGPL/MPL/EPL/EUPL and friends) are categorized; a copyleft warning fires only when copyleft applies on every choosable branch, and explicitly allowing an id overrides the copyleft action. Unrecognized ids and unparseable expressions (`SEE LICENSE IN …`, `WITH` exceptions) are named as `license-unknown`, never waved through. Malformed policy files fail closed: unknown keys, allow/deny overlap, and bad enum values exit `2` instead of scanning ungated.
+
+Worked example — a two-package project (`mit-pkg` under MIT, `gpl-pkg` under GPL-3.0-only) against `{ "deny": ["GPL-3.0-only"] }`. Real output:
+
+```text
+npm-supply-chain-scan: 2 locked package(s) scanned
+findings: 1 (high 1, medium 0, low 0, info 0)
+[HIGH] license-denied gpl-pkg@1.0.0 — license: GPL-3.0-only — GPL-3.0-only is on the policy deny list
+    gpl-pkg is licensed under terms the policy rejects (GPL-3.0-only).
+```
+
+The CLI exits `1` on that report, so the policy is a CI gate with no extra wiring.
+
+**Provenance.** With `--require-provenance` (or `"requireProvenance": true` in the policy), packages whose registry metadata declares no provenance attestation are flagged `missing-provenance`; pair it with `--online` (which reads the registry's `dist.attestations` signal and the version's license) or with offline metadata fixtures through the library. When an attestation names a source repository, it is cross-checked against the declared `repository` after normalizing `git+https://…git`, SSH, and scp-like spellings; a disagreement is `provenance-mismatch` at high severity, with both repositories and the publisher quoted as evidence. This is a metadata-signal check, not cryptographic verification of the attestation bundle — it catches absent or inconsistent declarations, and says so.
 
 ## Typosquat guards
 
@@ -95,17 +121,19 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - Install scripts are flagged, not judged: legitimate packages (native builds, binary downloads) use them too. The finding is a prompt to read the script.
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
+- License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
+- Provenance checks compare declared metadata signals (attestation presence, source-repository consistency). The attestation bundle itself is not fetched or cryptographically verified.
 
 ## Development
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (14 tests)
+npm test          # builds, then runs node:test suites (26 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```
 
-The typosquat threshold is pinned by a mutation check: widening the edit-distance limit from 2 to 4 in a scratch copy turns the false-positive guard tests red, which is how the guards earn their keep.
+The typosquat threshold is pinned by a mutation check: widening the edit-distance limit from 2 to 4 in a scratch copy turns the false-positive guard tests red, which is how the guards earn their keep. The SPDX evaluator is pinned the same way: evaluating `OR` as `AND` in a scratch copy turns five license tests red.
 
 ## License
 
