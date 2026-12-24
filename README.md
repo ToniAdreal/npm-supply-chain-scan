@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 26 tests, all green
+npm test        # 33 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -24,6 +24,7 @@ node dist/src/cli.js /path/to/project --online   # also fetch registry metadata
 node dist/src/cli.js /path/to/project --fail-on medium
 node dist/src/cli.js /path/to/project --policy policy.json   # SPDX license gate
 node dist/src/cli.js /path/to/project --online --require-provenance
+node dist/src/cli.js /path/to/project --sbom     # CycloneDX 1.5 SBOM (subset) as JSON
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -82,6 +83,29 @@ The CLI exits `1` on that report, so the policy is a CI gate with no extra wirin
 
 **Provenance.** With `--require-provenance` (or `"requireProvenance": true` in the policy), packages whose registry metadata declares no provenance attestation are flagged `missing-provenance`; pair it with `--online` (which reads the registry's `dist.attestations` signal and the version's license) or with offline metadata fixtures through the library. When an attestation names a source repository, it is cross-checked against the declared `repository` after normalizing `git+https://…git`, SSH, and scp-like spellings; a disagreement is `provenance-mismatch` at high severity, with both repositories and the publisher quoted as evidence. This is a metadata-signal check, not cryptographic verification of the attestation bundle — it catches absent or inconsistent declarations, and says so.
 
+## SBOM export
+
+`--sbom` prints a CycloneDX 1.5 JSON software bill of materials built from the same inputs as the scan: one component per locked `name@version` (nested duplicates of different versions stay distinct, identical copies collapse), each with a package-url (`pkg:npm/%40types/node@26.6.12`), declared licenses read from the installed `package.json` or registry metadata, the lockfile integrity hash transcribed from base64 to CycloneDX hex, the HTTPS distribution URL, and `scope: "optional"` for dev dependencies. Dependency edges come from the lock entries' declared dependencies, resolved to the nearest enclosing `node_modules` copy the way Node resolves them, plus the root component's direct dependencies. Output ordering is deterministic. Export mode exits `0`: the SBOM is the product, findings do not gate it.
+
+Fields with no source data are omitted and named in an `npm-supply-chain-scan:omitted-fields` property on the component instead of being invented. A recognized SPDX id becomes `{ "license": { "id": "MIT" } }`, a compound expression stays an `expression`, and unrecognized license text is carried verbatim as a license `name`. Pointed at this repository itself, the export lists 24 components; the first is:
+
+```json
+{
+  "type": "library",
+  "bom-ref": "pkg:npm/%40types/node@26.6.12",
+  "name": "node",
+  "purl": "pkg:npm/%40types/node@26.6.12",
+  "scope": "optional",
+  "group": "@types",
+  "version": "26.6.12",
+  "licenses": [{ "license": { "id": "MIT" } }],
+  "hashes": [{ "alg": "SHA-512", "content": "87aeacd1e04e5377edd74887e38e6fcf9c6420dafba714ada98530aca0ec4cf952157f1ca6bf7936f3cbefffc45d1652587012e65850329fac4563b96b7b5e5e" }],
+  "externalReferences": [{ "type": "distribution", "url": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz" }]
+}
+```
+
+This is a deliberate subset of CycloneDX: components, licenses, hashes, and dependency edges only — no vulnerabilities, services, or formulation. Hashes are transcribed from the lockfile, not recomputed from tarballs, so the SBOM evidences what the lockfile declares. The library exports `buildSbom` / `renderSbom` for embedding.
+
 ## Typosquat guards
 
 Naive edit-distance matching false-positives constantly, so the matcher refuses to flag when:
@@ -122,6 +146,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
+- The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - Provenance checks compare declared metadata signals (attestation presence, source-repository consistency). The attestation bundle itself is not fetched or cryptographically verified.
 
 ## Development

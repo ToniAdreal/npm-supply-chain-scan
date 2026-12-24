@@ -12,6 +12,7 @@ import {
   type Severity,
 } from "./scan.js";
 import { parseLicensePolicy } from "./policy.js";
+import { renderSbom } from "./sbom.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -102,6 +103,7 @@ export interface ParsedArgs {
   failOn: Severity;
   policyPath?: string;
   requireProvenance: boolean;
+  sbom: boolean;
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -111,11 +113,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let failOn: Severity = "high";
   let policyPath: string | undefined;
   let requireProvenance = false;
+  let sbom = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
     if (arg === "--json") json = true;
     else if (arg === "--online") online = true;
     else if (arg === "--require-provenance") requireProvenance = true;
+    else if (arg === "--sbom") sbom = true;
     else if (arg === "--policy") {
       const value = argv[++i] ?? "";
       if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
@@ -143,13 +147,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       dir = arg;
     }
   }
-  const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance };
+  const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance, sbom };
   if (policyPath !== undefined) parsed.policyPath = policyPath;
   return parsed;
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -197,6 +201,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         metadata[name] = await fetchMetadata(name, fetchImpl);
       }
       input.metadata = metadata;
+    }
+    if (args.sbom) {
+      // Export mode: the SBOM is the product, findings do not gate it.
+      io.stdout(`${renderSbom({
+        lockfile: input.lockfile,
+        ...(input.packageJson !== undefined ? { packageJson: input.packageJson } : {}),
+        ...(input.installedPackages ? { installedPackages: input.installedPackages } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+        ...(io.now ? { now: io.now } : {}),
+      })}\n`);
+      return 0;
     }
     const report = scanProject(input);
     io.stdout(`${args.json ? renderJsonReport(report) : renderHumanReport(report)}\n`);

@@ -273,7 +273,8 @@ function repositoryOf(pkg: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function licenseOf(pkg: Record<string, unknown>): string | undefined {
+/** Declared license expression from an installed package.json, if any. */
+export function declaredLicenseOf(pkg: Record<string, unknown>): string | undefined {
   const license = pkg["license"];
   if (typeof license === "string" && license.length > 0) return license;
   if (isRecord(license)) return asString(license["type"]);
@@ -444,7 +445,7 @@ export function scanProject(input: ScanInput): ScanReport {
 
     // Rule: license policy gate (opt-in via options.licensePolicy).
     if (licensePolicy !== undefined && (installedPkg !== undefined || meta !== undefined)) {
-      const expression = (installedPkg ? licenseOf(installedPkg) : undefined) ??
+      const expression = (installedPkg ? declaredLicenseOf(installedPkg) : undefined) ??
         (typeof meta?.license === "string" && meta.license.length > 0 ? meta.license : undefined);
       if (expression === undefined) {
         findings.push(finding(

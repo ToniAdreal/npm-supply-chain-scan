@@ -1,5 +1,6 @@
 export {
   SEVERITY_RANK,
+  declaredLicenseOf,
   directDependencyNames,
   editDistance,
   exitCodeFor,
@@ -34,3 +35,16 @@ export {
   type LicenseVerdictStatus,
   type UnknownLicenseAction,
 } from "./policy.js";
+export {
+  buildSbom,
+  integrityToHash,
+  licenseChoices,
+  npmPurl,
+  renderSbom,
+  splitScopedName,
+  type CycloneDxBom,
+  type CycloneDxComponent,
+  type CycloneDxDependency,
+  type CycloneDxLicenseChoice,
+  type SbomInput,
+} from "./sbom.js";
