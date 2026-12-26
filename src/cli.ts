@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -13,6 +13,15 @@ import {
 } from "./scan.js";
 import { parseLicensePolicy } from "./policy.js";
 import { renderSbom } from "./sbom.js";
+import {
+  buildBaseline,
+  diffBaseline,
+  exitCodeForDiff,
+  parseBaseline,
+  renderBaselineHumanReport,
+  renderBaselineJsonReport,
+  summarizeBaselineUpdate,
+} from "./baseline.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -104,6 +113,8 @@ export interface ParsedArgs {
   policyPath?: string;
   requireProvenance: boolean;
   sbom: boolean;
+  baselinePath?: string;
+  writeBaselinePath?: string;
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -114,6 +125,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let policyPath: string | undefined;
   let requireProvenance = false;
   let sbom = false;
+  let baselinePath: string | undefined;
+  let writeBaselinePath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
     if (arg === "--json") json = true;
@@ -128,6 +141,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const value = arg.slice("--policy=".length);
       if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
       policyPath = value;
+    }
+    else if (arg === "--baseline" || arg === "--write-baseline") {
+      const value = argv[++i] ?? "";
+      if (value.length === 0) throw new Error(`${arg} expects a path to a baseline JSON file`);
+      if (arg === "--baseline") baselinePath = value;
+      else writeBaselinePath = value;
+    } else if (arg.startsWith("--baseline=") || arg.startsWith("--write-baseline=")) {
+      const eq = arg.indexOf("=");
+      const value = arg.slice(eq + 1);
+      if (value.length === 0) throw new Error(`${arg.slice(0, eq)} expects a path to a baseline JSON file`);
+      if (arg.startsWith("--baseline=")) baselinePath = value;
+      else writeBaselinePath = value;
     }
     else if (arg === "--fail-on") {
       const value = argv[++i] ?? "";
@@ -147,13 +172,21 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       dir = arg;
     }
   }
+  if (baselinePath !== undefined && writeBaselinePath !== undefined) {
+    throw new Error("--baseline and --write-baseline cannot be combined; write first, then gate against it");
+  }
+  if (sbom && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
+    throw new Error("--sbom cannot be combined with --baseline/--write-baseline");
+  }
   const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance, sbom };
   if (policyPath !== undefined) parsed.policyPath = policyPath;
+  if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
+  if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
   return parsed;
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -214,6 +247,36 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       return 0;
     }
     const report = scanProject(input);
+    if (args.writeBaselinePath !== undefined) {
+      // Accept current findings as the baseline. An existing baseline is
+      // parsed first (malformed = fail closed, never overwritten blind)
+      // and the update lists exactly which fingerprints move.
+      const previous = existsSync(args.writeBaselinePath)
+        ? parseBaseline(readJson(args.writeBaselinePath))
+        : null;
+      const next = buildBaseline(report, io.now ? { now: io.now } : {});
+      const summary = summarizeBaselineUpdate(previous, next);
+      writeFileSync(args.writeBaselinePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+      const lines = [
+        `baseline written to ${args.writeBaselinePath}: ${next.fingerprints.length} finding fingerprint(s) accepted`,
+        `added: ${summary.added.length}`,
+        ...summary.added.map((fp) => `  + ${fp}`),
+        `removed: ${summary.removed.length}`,
+        ...summary.removed.map((fp) => `  - ${fp}`),
+      ];
+      io.stdout(`${lines.join("\n")}\n`);
+      return 0;
+    }
+    if (args.baselinePath !== undefined) {
+      // Malformed or missing baseline fails closed (exit 2 via catch):
+      // gating against a broken baseline would wave new risks through.
+      const baseline = parseBaseline(readJson(args.baselinePath));
+      const diff = diffBaseline(report, baseline);
+      io.stdout(
+        `${args.json ? renderBaselineJsonReport(report, diff) : renderBaselineHumanReport(report, diff)}\n`,
+      );
+      return exitCodeForDiff(diff, args.failOn);
+    }
     io.stdout(`${args.json ? renderJsonReport(report) : renderHumanReport(report)}\n`);
     return exitCodeFor(report, args.failOn);
   } catch (err) {

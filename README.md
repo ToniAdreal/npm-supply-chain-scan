@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 33 tests, all green
+npm test        # 43 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -25,6 +25,8 @@ node dist/src/cli.js /path/to/project --fail-on medium
 node dist/src/cli.js /path/to/project --policy policy.json   # SPDX license gate
 node dist/src/cli.js /path/to/project --online --require-provenance
 node dist/src/cli.js /path/to/project --sbom     # CycloneDX 1.5 SBOM (subset) as JSON
+node dist/src/cli.js /path/to/project --write-baseline baseline.json  # accept current findings
+node dist/src/cli.js /path/to/project --baseline baseline.json        # gate only on new findings
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -106,6 +108,33 @@ Fields with no source data are omitted and named in an `npm-supply-chain-scan:om
 
 This is a deliberate subset of CycloneDX: components, licenses, hashes, and dependency edges only — no vulnerabilities, services, or formulation. Hashes are transcribed from the lockfile, not recomputed from tarballs, so the SBOM evidences what the lockfile declares. The library exports `buildSbom` / `renderSbom` for embedding.
 
+## Baseline diff mode (adopting the scanner on an existing project)
+
+Pointing a scanner at a mature project usually surfaces a backlog of historical findings, and gating CI on all of them means CI is red forever — so nobody turns the gate on. Baseline mode fixes the adoption path: record today's findings once, then gate only on what is new.
+
+```bash
+node dist/src/cli.js /path/to/project --write-baseline baseline.json
+node dist/src/cli.js /path/to/project --baseline baseline.json   # in CI
+```
+
+Each finding gets a stable fingerprint (SHA-256 over rule id, package name, version, and normalized evidence; evidence line numbers are stripped, so inserting a line above a script does not mint a "new" finding, while a version bump does). The baseline file is JSON: format version, generation timestamp, the sorted fingerprint set, and a human-readable entry per fingerprint. `--write-baseline` lists exactly which fingerprints an update adds and removes, so accepting new risk is a reviewable diff. `--baseline` reports three sections — new (these gate CI, exit code follows `--fail-on` on new findings only), existing (accepted in the baseline, counted and listed but never gating), and resolved since baseline (findings that disappeared: fixed, or the package left the tree). A malformed or missing baseline fails closed with exit code 2; it is never treated as empty or full.
+
+Real output against the committed demo fixture, after writing its baseline:
+
+```text
+npm-supply-chain-scan: 3 locked package(s) scanned (baseline mode)
+baseline diff: 0 new, 2 existing (accepted in baseline), 0 resolved since baseline
+new findings (these gate CI):
+  none
+existing findings (in baseline, not gating):
+  [HIGH] typosquat lodahs@1.0.0 — edit distance 1 from popular package "lodash"
+  [MEDIUM] install-script lodahs@1.0.0 — scripts: (lockfile hasInstallScript)
+resolved since baseline:
+  none
+```
+
+A baseline is an explicit record that existing risks were reviewed and accepted for now. It does not make those risks disappear: existing findings stay visible in every report, and shrinking the baseline is the burn-down metric. The library exports `buildBaseline` / `parseBaseline` / `diffBaseline` / `exitCodeForDiff` / `fingerprintFinding` for embedding.
+
 ## Typosquat guards
 
 Naive edit-distance matching false-positives constantly, so the matcher refuses to flag when:
@@ -147,13 +176,14 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
+- A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
 - Provenance checks compare declared metadata signals (attestation presence, source-repository consistency). The attestation bundle itself is not fetched or cryptographically verified.
 
 ## Development
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (26 tests)
+npm test          # builds, then runs node:test suites (43 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

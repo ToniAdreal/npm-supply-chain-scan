@@ -48,3 +48,20 @@ export {
   type CycloneDxLicenseChoice,
   type SbomInput,
 } from "./sbom.js";
+export {
+  BASELINE_FORMAT_VERSION,
+  buildBaseline,
+  diffBaseline,
+  exitCodeForDiff,
+  fingerprintFinding,
+  normalizeEvidence,
+  parseBaseline,
+  renderBaselineHumanReport,
+  renderBaselineJsonReport,
+  summarizeBaselineUpdate,
+  type BaselineDiff,
+  type BaselineEntry,
+  type BaselineFile,
+  type BaselineUpdateSummary,
+  type BuildBaselineOptions,
+} from "./baseline.js";
