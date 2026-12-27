@@ -76,3 +76,15 @@ export {
   type OsvRangeEvent,
   type OsvSeverityLabel,
 } from "./osv.js";
+export {
+  DEFAULT_ALLOWED_PREDICATE_TYPES,
+  dssePae,
+  integrityDigest,
+  parseAttestationsFile,
+  verifyAttestation,
+  type AttestationFailureCode,
+  type AttestationInput,
+  type AttestationSubject,
+  type AttestationVerdict,
+  type VerifyAttestationOptions,
+} from "./attestation.js";

@@ -1,6 +1,6 @@
 # npm-supply-chain-scan
 
-A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals and SPDX license-policy checks.
+A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals, offline DSSE/Sigstore attestation verification, and SPDX license-policy checks.
 
 It is a heuristic signal scanner, not a vulnerability database. It does not replace `npm audit`; it answers a different question: "does anything in this dependency tree look like the shape of a supply-chain attack, and what is the evidence?"
 
@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 52 tests, all green
+npm test        # 63 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -28,6 +28,7 @@ node dist/src/cli.js /path/to/project --sbom     # CycloneDX 1.5 SBOM (subset) a
 node dist/src/cli.js /path/to/project --write-baseline baseline.json  # accept current findings
 node dist/src/cli.js /path/to/project --baseline baseline.json        # gate only on new findings
 node dist/src/cli.js /path/to/project --advisories osv.json          # match supplied OSV advisories
+node dist/src/cli.js /path/to/project --require-provenance --attestations attestations.json  # verify supplied DSSE bundles offline
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -64,6 +65,10 @@ The same CLI pointed at this repository itself reports `findings: 0` over its 24
 | `license-copyleft` | low | copyleft terms apply on every choosable branch and policy `copyleft` is `"warn"` (the default) | the expression and copyleft ids |
 | `missing-provenance` | medium | provenance required (`--require-provenance` or policy) but no attestation is declared | whether metadata was absent or declared none |
 | `provenance-mismatch` | high | attestation source repository differs from the declared repository | both repositories and the publisher, quoted |
+| `attestation-signature-invalid` | high | no DSSE signature verifies against the pinned key (or no trust anchor was supplied) over the recomputed PAE | the verification failure, quoted |
+| `attestation-subject-mismatch` | high | in-toto subject does not name the locked package, or its digest differs from the lockfile integrity | subject name and both digests |
+| `attestation-predicate-unsupported` | high | predicateType is not on the allowlist (SLSA provenance, npm publish) | the predicateType and the allowlist |
+| `attestation-malformed` / `attestation-identity-mismatch` | high | envelope/statement is not well-formed DSSE/in-toto, or the bundle certificate SAN is not the expected identity | the structural defect or the SANs found |
 | `known-vulnerability` | high (medium/low when the advisory labels itself MODERATE/LOW) | locked version falls inside a caller-supplied OSV advisory range (`--advisories osv.json`) | advisory id and aliases, affected span, fixed version, reference URL |
 
 Every finding carries an `evidence` string quoting the concrete input that triggered it, so a human can re-check the signal instead of trusting the tool.
@@ -85,7 +90,35 @@ findings: 1 (high 1, medium 0, low 0, info 0)
 
 The CLI exits `1` on that report, so the policy is a CI gate with no extra wiring.
 
-**Provenance.** With `--require-provenance` (or `"requireProvenance": true` in the policy), packages whose registry metadata declares no provenance attestation are flagged `missing-provenance`; pair it with `--online` (which reads the registry's `dist.attestations` signal and the version's license) or with offline metadata fixtures through the library. When an attestation names a source repository, it is cross-checked against the declared `repository` after normalizing `git+https://…git`, SSH, and scp-like spellings; a disagreement is `provenance-mismatch` at high severity, with both repositories and the publisher quoted as evidence. This is a metadata-signal check, not cryptographic verification of the attestation bundle — it catches absent or inconsistent declarations, and says so.
+**Provenance.** With `--require-provenance` (or `"requireProvenance": true` in the policy), packages whose registry metadata declares no provenance attestation are flagged `missing-provenance`; pair it with `--online` (which reads the registry's `dist.attestations` signal and the version's license) or with offline metadata fixtures through the library. When an attestation names a source repository, it is cross-checked against the declared `repository` after normalizing `git+https://…git`, SSH, and scp-like spellings; a disagreement is `provenance-mismatch` at high severity, with both repositories and the publisher quoted as evidence. This is a metadata-signal check — it catches absent or inconsistent declarations. Cryptographic verification of a supplied bundle is the next section.
+
+## Attestation verification (offline DSSE / Sigstore subset)
+
+`--attestations attestations.json` (or `attestations` in the library input) verifies caller-supplied provenance bundles with no network access. The file maps package names to either a raw DSSE envelope / Sigstore bundle, or a wrapper carrying the bundle plus its trust anchor:
+
+```json
+{
+  "provenance-demo-pkg": {
+    "bundle": { "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json", "verificationMaterial": { "...": "..." }, "dsseEnvelope": { "...": "..." } },
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+  }
+}
+```
+
+Verification recomputes the DSSE pre-authentication encoding (PAE) byte-exactly and checks at least one signature against the pinned public key (Ed25519, ECDSA, or RSA via `node:crypto`), parses the in-toto Statement, requires its `predicateType` to be on an allowlist (SLSA provenance v1/v0.2 and the npm publish attestation by default), and binds a subject to the locked package: the subject must name `name@version` (purl forms included) and its digest must equal the lockfile `integrity` hash after base64-to-hex conversion. Any mismatch fails closed as a named high-severity finding. A verified attestation satisfies `--require-provenance` even without registry metadata; a supplied-but-invalid one reports its attestation finding instead of `missing-provenance`. Attestations keyed to packages absent from the lockfile, and malformed attestation files, exit `2` rather than scanning ungated.
+
+Worked example — a validly signed statement whose subject digest was swapped after signing. Real output:
+
+```text
+npm-supply-chain-scan: 1 locked package(s) scanned
+findings: 2 (high 2, medium 0, low 0, info 0)
+[HIGH] attestation-signature-invalid provenance-demo-pkg@1.0.0 — no DSSE signature verifies against the pinned public key(s) over the recomputed PAE
+    provenance-demo-pkg carries a supplied attestation that does not verify (attestation-signature-invalid); do not trust this tarball's provenance.
+[HIGH] attestation-subject-mismatch provenance-demo-pkg@1.0.0 — subject "pkg:npm/provenance-demo-pkg@1.0.0" sha512 digest 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 != lockfile integrity digest 9b9c018315486558bfbda43f8989bf9395ac88564a9bdc1b8adc3ebb752d0048d784a3891145c7f435f70370b4a04be3ab980639cbc126373e0106638a184eed
+    provenance-demo-pkg carries a supplied attestation that does not verify (attestation-subject-mismatch); do not trust this tarball's provenance.
+```
+
+The trust anchor matters: a leaf certificate inside a bundle proves nothing by itself, because anyone can mint one. So bundle-certificate verification is off by default — pin `publicKeyPem`, or explicitly set `allowBundleCertificate: true` (with `expectedIdentity` to pin the certificate SAN) and accept the residual risk. This is an offline subset, not full Sigstore verification: the Rekor transparency log, the Fulcio certificate chain, and signing time are not checked, and every verdict names those gaps in its `unsupported` list instead of implying them. The library exports `verifyAttestation` / `dssePae` / `parseAttestationsFile` for embedding.
 
 ## SBOM export
 
@@ -185,13 +218,13 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
-- Provenance checks compare declared metadata signals (attestation presence, source-repository consistency). The attestation bundle itself is not fetched or cryptographically verified.
+- Provenance metadata checks compare declared signals (attestation presence, source-repository consistency). Supplied attestation bundles are verified offline as a DSSE/in-toto subset against a caller-pinned key; Rekor transparency-log entries, the Fulcio certificate chain, and signing time are not verified, and bundles are never fetched.
 
 ## Development
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (52 tests)
+npm test          # builds, then runs node:test suites (63 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

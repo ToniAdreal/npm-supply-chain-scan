@@ -12,6 +12,7 @@ import {
   type Severity,
 } from "./scan.js";
 import { parseLicensePolicy } from "./policy.js";
+import { parseAttestationsFile } from "./attestation.js";
 import { renderSbom } from "./sbom.js";
 import {
   buildBaseline,
@@ -114,6 +115,7 @@ export interface ParsedArgs {
   requireProvenance: boolean;
   sbom: boolean;
   advisoriesPath?: string;
+  attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
 }
@@ -127,6 +129,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let requireProvenance = false;
   let sbom = false;
   let advisoriesPath: string | undefined;
+  let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
@@ -152,6 +155,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const value = arg.slice("--advisories=".length);
       if (value.length === 0) throw new Error("--advisories expects a path to an OSV JSON file");
       advisoriesPath = value;
+    }
+    else if (arg === "--attestations") {
+      const value = argv[++i] ?? "";
+      if (value.length === 0) throw new Error("--attestations expects a path to an attestations JSON file");
+      attestationsPath = value;
+    } else if (arg.startsWith("--attestations=")) {
+      const value = arg.slice("--attestations=".length);
+      if (value.length === 0) throw new Error("--attestations expects a path to an attestations JSON file");
+      attestationsPath = value;
     }
     else if (arg === "--baseline" || arg === "--write-baseline") {
       const value = argv[++i] ?? "";
@@ -189,16 +201,20 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (sbom && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
     throw new Error("--sbom cannot be combined with --baseline/--write-baseline");
   }
+  if (sbom && attestationsPath !== undefined) {
+    throw new Error("--sbom cannot be combined with --attestations; attestation findings do not gate SBOM export");
+  }
   const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance, sbom };
   if (policyPath !== undefined) parsed.policyPath = policyPath;
   if (advisoriesPath !== undefined) parsed.advisoriesPath = advisoriesPath;
+  if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
   return parsed;
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -233,6 +249,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     if (args.advisoriesPath !== undefined) {
       // Malformed advisory files fail closed in scanProject (exit 2).
       input.advisories = readJson(args.advisoriesPath);
+    }
+    if (args.attestationsPath !== undefined) {
+      // Malformed attestation files fail closed (exit 2 via catch).
+      input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
     }
     if (args.requireProvenance) {
       input.options = { ...input.options, requireProvenance: true };

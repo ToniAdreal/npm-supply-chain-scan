@@ -1,6 +1,11 @@
 import { POPULAR_PACKAGES, POPULAR_SCOPED_PACKAGES } from "./popular.js";
 import { matchAdvisories, parseOsvAdvisories } from "./osv.js";
 import {
+  verifyAttestation,
+  type AttestationInput,
+  type AttestationVerdict,
+} from "./attestation.js";
+import {
   evaluateLicense,
   normalizeRepositoryRef,
   parseLicensePolicy,
@@ -30,7 +35,12 @@ export type RuleId =
   | "license-denied"
   | "license-unknown"
   | "license-copyleft"
-  | "known-vulnerability";
+  | "known-vulnerability"
+  | "attestation-malformed"
+  | "attestation-signature-invalid"
+  | "attestation-subject-mismatch"
+  | "attestation-predicate-unsupported"
+  | "attestation-identity-mismatch";
 
 export interface Finding {
   ruleId: RuleId;
@@ -109,6 +119,15 @@ export interface ScanInput {
    * Matching is offline and only as complete as the records supplied.
    */
   advisories?: unknown;
+  /**
+   * Caller-supplied DSSE/Sigstore attestations keyed by package name,
+   * verified offline against the lockfile integrity (see attestation.ts).
+   * A verified attestation satisfies `requireProvenance`; a supplied but
+   * invalid one yields its named attestation finding instead of
+   * `missing-provenance`. Keys naming packages absent from the lockfile
+   * fail closed: a typo must not scan ungated.
+   */
+  attestations?: Record<string, AttestationInput>;
   options?: ScanOptions;
 }
 
@@ -336,6 +355,33 @@ export function scanProject(input: ScanInput): ScanReport {
     if (!byName.has(entry.name)) byName.set(entry.name, entry);
   }
   const findings: Finding[] = [];
+  const attestationVerdicts = new Map<string, AttestationVerdict>();
+  if (input.attestations !== undefined) {
+    for (const [name, attestation] of Object.entries(input.attestations)) {
+      const entry = byName.get(name);
+      if (entry === undefined) {
+        fail(`attestation supplied for "${name}", which is not in the lockfile`);
+      }
+      const keys = [
+        ...(attestation.publicKeysPem ?? []),
+        ...(attestation.publicKeyPem !== undefined ? [attestation.publicKeyPem] : []),
+      ];
+      attestationVerdicts.set(name, verifyAttestation(attestation.bundle ?? attestation.envelope, {
+        publicKeysPem: keys,
+        expectedPackage: entry.version ? { name: entry.name, version: entry.version } : { name: entry.name },
+        ...(entry.integrity !== undefined ? { expectedIntegrity: entry.integrity } : {}),
+        ...(attestation.allowedPredicateTypes !== undefined
+          ? { allowedPredicateTypes: attestation.allowedPredicateTypes }
+          : {}),
+        ...(attestation.expectedIdentity !== undefined
+          ? { expectedIdentity: attestation.expectedIdentity }
+          : {}),
+        ...(attestation.allowBundleCertificate !== undefined
+          ? { allowBundleCertificate: attestation.allowBundleCertificate }
+          : {}),
+      }));
+    }
+  }
 
   for (const entry of byName.values()) {
     const meta = input.metadata?.[entry.name];
@@ -424,11 +470,31 @@ export function scanProject(input: ScanInput): ScanReport {
           : `${entry.name} resolves from a non-registry source (${entry.resolved.split(":")[0]}:), outside registry immutability.`,
       ));
     }
+    // Rule: supplied DSSE attestation, verified offline (attestation.ts).
+    // A verified bundle satisfies requireProvenance even with no registry
+    // metadata; an invalid one reports its named failure(s) at high
+    // severity and supersedes missing-provenance for this package.
+    const verdict = attestationVerdicts.get(entry.name);
+    if (verdict !== undefined && !verdict.ok) {
+      for (const [i, code] of verdict.failures.entries()) {
+        findings.push(finding(
+          code, "high", entry,
+          verdict.reasons[i] ?? code,
+          `${entry.name} carries a supplied attestation that does not verify (${code}); do not trust this tarball's provenance.`,
+        ));
+      }
+    }
+
     // Rule: provenance attestation signal. This checks declared metadata
     // (attestation present, source repository consistent with the declared
-    // repository); it does not verify the attestation bundle itself.
+    // repository); bundle verification is the attestation rule above.
     const provenance = meta?.provenance ?? undefined;
-    if (requireProvenance && provenance?.attested !== true) {
+    if (
+      requireProvenance &&
+      provenance?.attested !== true &&
+      verdict?.ok !== true &&
+      verdict === undefined
+    ) {
       findings.push(finding(
         "missing-provenance", "medium", entry,
         meta === undefined
