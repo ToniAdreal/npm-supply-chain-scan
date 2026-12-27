@@ -113,6 +113,7 @@ export interface ParsedArgs {
   policyPath?: string;
   requireProvenance: boolean;
   sbom: boolean;
+  advisoriesPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
 }
@@ -125,6 +126,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let policyPath: string | undefined;
   let requireProvenance = false;
   let sbom = false;
+  let advisoriesPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
@@ -141,6 +143,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const value = arg.slice("--policy=".length);
       if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
       policyPath = value;
+    }
+    else if (arg === "--advisories") {
+      const value = argv[++i] ?? "";
+      if (value.length === 0) throw new Error("--advisories expects a path to an OSV JSON file");
+      advisoriesPath = value;
+    } else if (arg.startsWith("--advisories=")) {
+      const value = arg.slice("--advisories=".length);
+      if (value.length === 0) throw new Error("--advisories expects a path to an OSV JSON file");
+      advisoriesPath = value;
     }
     else if (arg === "--baseline" || arg === "--write-baseline") {
       const value = argv[++i] ?? "";
@@ -180,13 +191,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   }
   const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance, sbom };
   if (policyPath !== undefined) parsed.policyPath = policyPath;
+  if (advisoriesPath !== undefined) parsed.advisoriesPath = advisoriesPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
   return parsed;
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -217,6 +229,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     if (args.policyPath !== undefined) {
       // Malformed policy files fail closed (exit 2), never scan ungated.
       input.options = { ...input.options, licensePolicy: parseLicensePolicy(readJson(args.policyPath)) };
+    }
+    if (args.advisoriesPath !== undefined) {
+      // Malformed advisory files fail closed in scanProject (exit 2).
+      input.advisories = readJson(args.advisoriesPath);
     }
     if (args.requireProvenance) {
       input.options = { ...input.options, requireProvenance: true };

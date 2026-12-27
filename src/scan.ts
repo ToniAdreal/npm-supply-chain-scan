@@ -1,4 +1,5 @@
 import { POPULAR_PACKAGES, POPULAR_SCOPED_PACKAGES } from "./popular.js";
+import { matchAdvisories, parseOsvAdvisories } from "./osv.js";
 import {
   evaluateLicense,
   normalizeRepositoryRef,
@@ -28,7 +29,8 @@ export type RuleId =
   | "provenance-mismatch"
   | "license-denied"
   | "license-unknown"
-  | "license-copyleft";
+  | "license-copyleft"
+  | "known-vulnerability";
 
 export interface Finding {
   ruleId: RuleId;
@@ -102,6 +104,11 @@ export interface ScanInput {
   installedPackages?: Record<string, unknown>;
   /** Offline registry metadata fixtures, keyed by package name. */
   metadata?: Record<string, RegistryMetadata>;
+  /**
+   * Caller-supplied OSV advisories (record, array, or `{ vulns: [...] }`).
+   * Matching is offline and only as complete as the records supplied.
+   */
+  advisories?: unknown;
   options?: ScanOptions;
 }
 
@@ -480,6 +487,27 @@ export function scanProject(input: ScanInput): ScanReport {
           }
         }
       }
+    }
+  }
+
+  // Rule: locked version falls inside a supplied OSV advisory range.
+  if (input.advisories !== undefined) {
+    const advisories = parseOsvAdvisories(input.advisories);
+    const unique = [...new Map(entries.map((e) => [`${e.name}@${e.version ?? ""}`, e])).values()];
+    for (const match of matchAdvisories(unique, advisories)) {
+      const aliasText = match.aliases.length > 0 ? ` (${match.aliases.join(", ")})` : "";
+      const fixText = match.fixedVersion ? `; fixed in ${match.fixedVersion}` : "; no fixed version declared";
+      findings.push({
+        ruleId: "known-vulnerability",
+        severity: match.severity,
+        packageName: match.packageName,
+        version: match.version,
+        evidence: `${match.advisoryId}${aliasText} affects ${match.affectedSpan}${fixText}` +
+          (match.referenceUrl ? `; ${match.referenceUrl}` : ""),
+        message: `${match.packageName}@${match.version} is affected by ${match.advisoryId}` +
+          (match.summary ? `: ${match.summary}` : "") +
+          (match.fixedVersion ? ` Upgrade to ${match.fixedVersion} or later.` : " No fixed version is declared in the advisory."),
+      });
     }
   }
 

@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 43 tests, all green
+npm test        # 52 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -27,6 +27,7 @@ node dist/src/cli.js /path/to/project --online --require-provenance
 node dist/src/cli.js /path/to/project --sbom     # CycloneDX 1.5 SBOM (subset) as JSON
 node dist/src/cli.js /path/to/project --write-baseline baseline.json  # accept current findings
 node dist/src/cli.js /path/to/project --baseline baseline.json        # gate only on new findings
+node dist/src/cli.js /path/to/project --advisories osv.json          # match supplied OSV advisories
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -63,6 +64,7 @@ The same CLI pointed at this repository itself reports `findings: 0` over its 24
 | `license-copyleft` | low | copyleft terms apply on every choosable branch and policy `copyleft` is `"warn"` (the default) | the expression and copyleft ids |
 | `missing-provenance` | medium | provenance required (`--require-provenance` or policy) but no attestation is declared | whether metadata was absent or declared none |
 | `provenance-mismatch` | high | attestation source repository differs from the declared repository | both repositories and the publisher, quoted |
+| `known-vulnerability` | high (medium/low when the advisory labels itself MODERATE/LOW) | locked version falls inside a caller-supplied OSV advisory range (`--advisories osv.json`) | advisory id and aliases, affected span, fixed version, reference URL |
 
 Every finding carries an `evidence` string quoting the concrete input that triggered it, so a human can re-check the signal instead of trusting the tool.
 
@@ -135,6 +137,12 @@ resolved since baseline:
 
 A baseline is an explicit record that existing risks were reviewed and accepted for now. It does not make those risks disappear: existing findings stay visible in every report, and shrinking the baseline is the burn-down metric. The library exports `buildBaseline` / `parseBaseline` / `diffBaseline` / `exitCodeForDiff` / `fingerprintFinding` for embedding.
 
+## OSV advisory matching
+
+`--advisories osv.json` (or `advisories` in the library input) matches locked `name@version` pairs, including nested duplicate versions, against caller-supplied [OSV](https://ossf.github.io/osv-schema/) records: a single record, an array, or an OSV API `{ "vulns": [...] }` response. Range events follow OSV semantics exactly: `introduced` is inclusive (`"0"` means from the beginning), `fixed` is exclusive, `last_affected` is inclusive, and a package can be reintroduced after a fix. Explicit `versions` lists match exactly, withdrawn records never match, and non-npm ecosystems are ignored. Severity comes from the advisory's `database_specific.severity` label (CRITICAL/HIGH gate as high, MODERATE as medium, LOW as low; unlabeled advisories gate as high). Each finding quotes the advisory id, its CVE/GHSA aliases, the affected span, and the fixed version to upgrade to. Malformed advisory files fail closed with exit code 2.
+
+This is offline matching against records you supply, for example an OSV.dev or GHSA export committed next to the lockfile. It does not fetch advisories and does not claim database completeness: no match means no *supplied* advisory covers the tree. The library exports `parseOsvAdvisories` / `matchAdvisories` / `compareVersions` for embedding.
+
 ## Typosquat guards
 
 Naive edit-distance matching false-positives constantly, so the matcher refuses to flag when:
@@ -169,7 +177,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ## Honest boundaries
 
-- Heuristics are not a vulnerability database. A clean report means "no risk signals found", not "this tree is safe". Run `npm audit` for known-vulnerability matching.
+- Heuristics are not a vulnerability database, and OSV matching covers only the records supplied via `--advisories`. A clean report means "no risk signals found", not "this tree is safe". Run `npm audit` for registry-backed known-vulnerability matching.
 - The popular-package list is small and hand-curated (~100 names plus 16 scoped). Typosquats of packages outside the list are not detected.
 - Install scripts are flagged, not judged: legitimate packages (native builds, binary downloads) use them too. The finding is a prompt to read the script.
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
@@ -183,7 +191,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (43 tests)
+npm test          # builds, then runs node:test suites (52 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

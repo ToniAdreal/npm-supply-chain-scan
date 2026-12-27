@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- OSV advisory matching: `--advisories osv.json` / library `advisories` input matches locked versions (nested duplicates included) against caller-supplied OSV records with exact event semantics (`introduced` inclusive, `fixed` exclusive, `last_affected` inclusive, reintroduction spans, explicit version lists, withdrawn records ignored). New `known-vulnerability` rule quotes advisory id, aliases, affected span, and fixed version; severity follows the advisory label, unlabeled records gate as high. Offline only: no advisory fetching, no completeness claim. Malformed advisory files fail closed (CLI exit 2).
+- 9 new tests (52 total).
+
 ## 0.2.0
 
 - Provenance signals: `missing-provenance` (medium, opt-in via `--require-provenance` or policy) and `provenance-mismatch` (high) when an attestation's source repository disagrees with the declared repository after URL-spelling normalization. `--online` now also reads the registry `dist.attestations` signal, publisher, and version license. Metadata-signal check only; the attestation bundle is not cryptographically verified.

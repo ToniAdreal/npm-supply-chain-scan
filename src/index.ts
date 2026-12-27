@@ -65,3 +65,14 @@ export {
   type BaselineUpdateSummary,
   type BuildBaselineOptions,
 } from "./baseline.js";
+export {
+  compareVersions,
+  matchAdvisories,
+  parseOsvAdvisories,
+  parseVersion,
+  type AdvisoryMatch,
+  type OsvAdvisory,
+  type OsvAffected,
+  type OsvRangeEvent,
+  type OsvSeverityLabel,
+} from "./osv.js";
