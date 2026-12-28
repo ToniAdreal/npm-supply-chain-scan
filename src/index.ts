@@ -88,3 +88,13 @@ export {
   type AttestationVerdict,
   type VerifyAttestationOptions,
 } from "./attestation.js";
+export {
+  checkDependencyConfusion,
+  parseDependencyConfusionPolicy,
+  parseNpmrc,
+  type ConfusionEntry,
+  type ConfusionFinding,
+  type ConfusionRuleId,
+  type DependencyConfusionPolicy,
+  type ParsedNpmrc,
+} from "./confusion.js";

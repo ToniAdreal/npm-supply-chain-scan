@@ -12,6 +12,7 @@ import {
   type Severity,
 } from "./scan.js";
 import { parseLicensePolicy } from "./policy.js";
+import type { DependencyConfusionPolicy } from "./confusion.js";
 import { parseAttestationsFile } from "./attestation.js";
 import { renderSbom } from "./sbom.js";
 import {
@@ -118,6 +119,10 @@ export interface ParsedArgs {
   attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
+  privateScopes: string[];
+  privatePackages: string[];
+  privateRegistries: string[];
+  npmrcPath?: string;
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -132,6 +137,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
+  const privateScopes: string[] = [];
+  const privatePackages: string[] = [];
+  const privateRegistries: string[] = [];
+  let npmrcPath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
     if (arg === "--json") json = true;
@@ -177,6 +186,21 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (arg.startsWith("--baseline=")) baselinePath = value;
       else writeBaselinePath = value;
     }
+    else if (
+      arg === "--private-scope" || arg === "--private-package" ||
+      arg === "--private-registry" || arg === "--npmrc" ||
+      arg.startsWith("--private-scope=") || arg.startsWith("--private-package=") ||
+      arg.startsWith("--private-registry=") || arg.startsWith("--npmrc=")
+    ) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      const value = eq === -1 ? (argv[++i] ?? "") : arg.slice(eq + 1);
+      if (value.length === 0) throw new Error(`${flag} expects a value`);
+      if (flag === "--private-scope") privateScopes.push(value);
+      else if (flag === "--private-package") privatePackages.push(value);
+      else if (flag === "--private-registry") privateRegistries.push(value);
+      else npmrcPath = value;
+    }
     else if (arg === "--fail-on") {
       const value = argv[++i] ?? "";
       if (!SEVERITIES.includes(value)) {
@@ -201,10 +225,20 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (sbom && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
     throw new Error("--sbom cannot be combined with --baseline/--write-baseline");
   }
+  if (sbom && (privateScopes.length > 0 || privatePackages.length > 0)) {
+    throw new Error("--sbom cannot be combined with --private-scope/--private-package; confusion findings do not gate SBOM export");
+  }
+  if (privateRegistries.length > 0 && privateScopes.length === 0 && privatePackages.length === 0) {
+    throw new Error("--private-registry needs at least one --private-scope or --private-package to check");
+  }
   if (sbom && attestationsPath !== undefined) {
     throw new Error("--sbom cannot be combined with --attestations; attestation findings do not gate SBOM export");
   }
-  const parsed: ParsedArgs = { dir, json, online, failOn, requireProvenance, sbom };
+  const parsed: ParsedArgs = {
+    dir, json, online, failOn, requireProvenance, sbom,
+    privateScopes, privatePackages, privateRegistries,
+  };
+  if (npmrcPath !== undefined) parsed.npmrcPath = npmrcPath;
   if (policyPath !== undefined) parsed.policyPath = policyPath;
   if (advisoriesPath !== undefined) parsed.advisoriesPath = advisoriesPath;
   if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
@@ -214,7 +248,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -253,6 +287,25 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     if (args.attestationsPath !== undefined) {
       // Malformed attestation files fail closed (exit 2 via catch).
       input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
+    }
+    if (args.privateScopes.length > 0 || args.privatePackages.length > 0) {
+      // Dependency-confusion gate. The project's own .npmrc is read for
+      // scope pinning unless --npmrc points elsewhere; only registry
+      // lines are parsed, auth tokens never enter findings. A malformed
+      // policy or .npmrc fails closed (exit 2 via catch).
+      const policy: DependencyConfusionPolicy = {
+        privateScopes: args.privateScopes,
+        privatePackages: args.privatePackages,
+        ...(args.privateRegistries.length > 0
+          ? { privateRegistries: args.privateRegistries }
+          : {}),
+      };
+      input.options = { ...input.options, dependencyConfusion: policy };
+      const npmrcPath = args.npmrcPath ?? join(args.dir, ".npmrc");
+      if (existsSync(npmrcPath)) input.npmrc = readFileSync(npmrcPath, "utf8");
+      else if (args.npmrcPath !== undefined) {
+        throw new Error(`no .npmrc at ${args.npmrcPath}`);
+      }
     }
     if (args.requireProvenance) {
       input.options = { ...input.options, requireProvenance: true };

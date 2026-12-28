@@ -11,6 +11,11 @@ import {
   parseLicensePolicy,
   type LicensePolicy,
 } from "./policy.js";
+import {
+  checkDependencyConfusion,
+  parseNpmrc,
+  type DependencyConfusionPolicy,
+} from "./confusion.js";
 
 export type Severity = "high" | "medium" | "low" | "info";
 
@@ -40,7 +45,10 @@ export type RuleId =
   | "attestation-signature-invalid"
   | "attestation-subject-mismatch"
   | "attestation-predicate-unsupported"
-  | "attestation-identity-mismatch";
+  | "attestation-identity-mismatch"
+  | "dependency-confusion"
+  | "private-registry-unpinned"
+  | "private-registry-mismatch";
 
 export interface Finding {
   ruleId: RuleId;
@@ -103,6 +111,13 @@ export interface ScanOptions {
    * the license policy's `requireProvenance`, then false.
    */
   requireProvenance?: boolean;
+  /**
+   * Dependency-confusion gate: names/scopes declared private must not
+   * resolve from a public registry, and (when `npmrc` is supplied)
+   * their scope must be pinned to a private registry. Malformed
+   * policies throw instead of silently disabling the gate.
+   */
+  dependencyConfusion?: DependencyConfusionPolicy;
 }
 
 export interface ScanInput {
@@ -128,6 +143,12 @@ export interface ScanInput {
    * fail closed: a typo must not scan ungated.
    */
   attestations?: Record<string, AttestationInput>;
+  /**
+   * Raw `.npmrc` text for the dependency-confusion pinning checks.
+   * Only registry lines are parsed; auth tokens are never read into
+   * findings. Ignored unless `options.dependencyConfusion` is set.
+   */
+  npmrc?: string;
   options?: ScanOptions;
 }
 
@@ -574,6 +595,22 @@ export function scanProject(input: ScanInput): ScanReport {
           (match.summary ? `: ${match.summary}` : "") +
           (match.fixedVersion ? ` Upgrade to ${match.fixedVersion} or later.` : " No fixed version is declared in the advisory."),
       });
+    }
+  }
+
+  // Rule: dependency confusion — declared-private names/scopes resolving
+  // from a public registry, or unpinned in .npmrc (see confusion.ts).
+  // Every lock entry is checked, not just the shallowest per name: a
+  // nested public copy of an internal package is still internal code
+  // replaced. Identical findings from duplicate entries collapse.
+  if (options.dependencyConfusion !== undefined) {
+    const npmrc = input.npmrc === undefined ? undefined : parseNpmrc(input.npmrc);
+    const seen = new Set<string>();
+    for (const f of checkDependencyConfusion(entries, options.dependencyConfusion, npmrc)) {
+      const key = `${f.ruleId}|${f.packageName}|${f.version ?? ""}|${f.evidence}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      findings.push(f);
     }
   }
 

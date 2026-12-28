@@ -1,6 +1,6 @@
 # npm-supply-chain-scan
 
-A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals, offline DSSE/Sigstore attestation verification, and SPDX license-policy checks.
+A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals, offline DSSE/Sigstore attestation verification, SPDX license-policy checks, and dependency-confusion detection for private scopes.
 
 It is a heuristic signal scanner, not a vulnerability database. It does not replace `npm audit`; it answers a different question: "does anything in this dependency tree look like the shape of a supply-chain attack, and what is the evidence?"
 
@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 63 tests, all green
+npm test        # 78 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -29,6 +29,7 @@ node dist/src/cli.js /path/to/project --write-baseline baseline.json  # accept c
 node dist/src/cli.js /path/to/project --baseline baseline.json        # gate only on new findings
 node dist/src/cli.js /path/to/project --advisories osv.json          # match supplied OSV advisories
 node dist/src/cli.js /path/to/project --require-provenance --attestations attestations.json  # verify supplied DSSE bundles offline
+node dist/src/cli.js /path/to/project --private-scope @acme --private-registry https://npm.acme.example  # dependency-confusion gate
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -69,6 +70,9 @@ The same CLI pointed at this repository itself reports `findings: 0` over its 24
 | `attestation-subject-mismatch` | high | in-toto subject does not name the locked package, or its digest differs from the lockfile integrity | subject name and both digests |
 | `attestation-predicate-unsupported` | high | predicateType is not on the allowlist (SLSA provenance, npm publish) | the predicateType and the allowlist |
 | `attestation-malformed` / `attestation-identity-mismatch` | high | envelope/statement is not well-formed DSSE/in-toto, or the bundle certificate SAN is not the expected identity | the structural defect or the SANs found |
+| `dependency-confusion` | high | package under a declared-private scope/name resolves from a public registry host, or `.npmrc` pins a private scope to a public registry | the resolved URL / `.npmrc` mapping, quoted |
+| `private-registry-unpinned` | medium | private scope has no `.npmrc` registry mapping (or unscoped private name) while the default registry is public, so a higher public version would shadow the internal package | the missing mapping and the effective default registry |
+| `private-registry-mismatch` | medium | private package resolves from a host that is neither public nor an expected private registry, has no `resolved` URL, or its scope is pinned to an unexpected host | the resolved URL / mapping and the expected hosts |
 | `known-vulnerability` | high (medium/low when the advisory labels itself MODERATE/LOW) | locked version falls inside a caller-supplied OSV advisory range (`--advisories osv.json`) | advisory id and aliases, affected span, fixed version, reference URL |
 
 Every finding carries an `evidence` string quoting the concrete input that triggered it, so a human can re-check the signal instead of trusting the tool.
@@ -119,6 +123,28 @@ findings: 2 (high 2, medium 0, low 0, info 0)
 ```
 
 The trust anchor matters: a leaf certificate inside a bundle proves nothing by itself, because anyone can mint one. So bundle-certificate verification is off by default — pin `publicKeyPem`, or explicitly set `allowBundleCertificate: true` (with `expectedIdentity` to pin the certificate SAN) and accept the residual risk. This is an offline subset, not full Sigstore verification: the Rekor transparency log, the Fulcio certificate chain, and signing time are not checked, and every verdict names those gaps in its `unsupported` list instead of implying them. The library exports `verifyAttestation` / `dssePae` / `parseAttestationsFile` for embedding.
+
+## Dependency-confusion gate
+
+Internal packages are usually served by a private registry under a private scope (`@acme/...`). If that scope is not pinned to the private registry in `.npmrc`, the installer falls back to the public npm registry, where anyone can publish a same-named package with a higher version and have it installed instead. Declare what is private and the scanner checks the three places the truth is recorded:
+
+```bash
+node dist/src/cli.js /path/to/project --private-scope @acme --private-registry https://npm.acme.example
+node dist/src/cli.js /path/to/project --private-package acme-internal-lib --private-registry https://npm.acme.example
+```
+
+`--private-scope` / `--private-package` / `--private-registry` are repeatable. The project's own `.npmrc` is read for scope pinning (`--npmrc path` overrides); only `registry=` and `@scope:registry=` lines are parsed, so auth tokens in the same file never enter findings or error messages. A private package whose lockfile `resolved` URL points at a public registry host (`registry.npmjs.org` by default, extensible via `publicRegistryHosts` in the library policy) is `dependency-confusion` at high severity, including nested copies; a private scope explicitly mapped to a public registry flags at config level even when today's lockfile is clean. A scope with no mapping while the default registry is public (or unset, since npm defaults to public) is `private-registry-unpinned`, and unscoped private names get the same warning because no scope mapping can pin them. Resolving from an unexpected third host, or recording no `resolved` URL at all, is `private-registry-mismatch`. Malformed policies and conflicting `.npmrc` mappings fail closed with exit `2`.
+
+Real output against a two-package project whose `@acme/widgets` was locked from the public registry at version 9.9.9:
+
+```text
+npm-supply-chain-scan: 2 locked package(s) scanned
+findings: 1 (high 1, medium 0, low 0, info 0)
+[HIGH] dependency-confusion @acme/widgets@9.9.9 — resolved: https://registry.npmjs.org/@acme/widgets/-/widgets-9.9.9.tgz (public registry host registry.npmjs.org)
+    @acme/widgets is declared private but the lockfile resolves it from the public registry; this is the dependency-confusion shape — verify who published that tarball.
+```
+
+This is an offline origin check, not a registry lookup: it cannot tell whether a same-named package exists on the public registry today, and it only protects names and scopes you declare private. The library exports `checkDependencyConfusion` / `parseDependencyConfusionPolicy` / `parseNpmrc` for embedding.
 
 ## SBOM export
 
@@ -214,6 +240,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The popular-package list is small and hand-curated (~100 names plus 16 scoped). Typosquats of packages outside the list are not detected.
 - Install scripts are flagged, not judged: legitimate packages (native builds, binary downloads) use them too. The finding is a prompt to read the script.
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
+- Dependency-confusion checks cover only declared-private names/scopes and recorded origins (lockfile `resolved` URLs, `.npmrc` registry mappings). Whether a shadowing package exists on the public registry right now needs a network lookup this tool does not do.
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
@@ -224,7 +251,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (63 tests)
+npm test          # builds, then runs node:test suites (78 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```
