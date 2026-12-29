@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   exitCodeFor,
@@ -24,6 +24,7 @@ import {
   renderBaselineJsonReport,
   summarizeBaselineUpdate,
 } from "./baseline.js";
+import { renderSarif } from "./sarif.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -107,8 +108,13 @@ export async function fetchMetadata(
   return meta;
 }
 
+export type ReportFormat = "human" | "json" | "sarif";
+
 export interface ParsedArgs {
   dir: string;
+  /** Report format; --json is shorthand for --format json. */
+  format: ReportFormat;
+  /** True when format is "json" (kept for existing callers). */
   json: boolean;
   online: boolean;
   failOn: Severity;
@@ -127,7 +133,9 @@ export interface ParsedArgs {
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   let dir = ".";
-  let json = false;
+  let format: ReportFormat = "human";
+  let formatExplicit = false;
+  let jsonExplicit = false;
   let online = false;
   let failOn: Severity = "high";
   let policyPath: string | undefined;
@@ -143,7 +151,26 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let npmrcPath: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
-    if (arg === "--json") json = true;
+    if (arg === "--json") {
+      if (formatExplicit && format !== "json") {
+        throw new Error(`--json cannot be combined with --format ${format}`);
+      }
+      format = "json";
+      jsonExplicit = true;
+    } else if (arg === "--format" || arg.startsWith("--format=")) {
+      const value = arg === "--format" ? (argv[++i] ?? "") : arg.slice("--format=".length);
+      if (value !== "human" && value !== "json" && value !== "sarif") {
+        throw new Error(`--format expects one of human/json/sarif, got "${value}"`);
+      }
+      if (jsonExplicit && value !== "json") {
+        throw new Error(`--json cannot be combined with --format ${value}`);
+      }
+      if (formatExplicit && format !== value) {
+        throw new Error(`--format given twice with different values (${format} and ${value})`);
+      }
+      format = value;
+      formatExplicit = true;
+    }
     else if (arg === "--online") online = true;
     else if (arg === "--require-provenance") requireProvenance = true;
     else if (arg === "--sbom") sbom = true;
@@ -234,8 +261,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (sbom && attestationsPath !== undefined) {
     throw new Error("--sbom cannot be combined with --attestations; attestation findings do not gate SBOM export");
   }
+  if (sbom && format === "sarif") {
+    throw new Error("--sbom cannot be combined with --format sarif; choose one export");
+  }
+  if (writeBaselinePath !== undefined && format === "sarif") {
+    throw new Error("--write-baseline cannot be combined with --format sarif; write the baseline first, then export SARIF against it with --baseline");
+  }
   const parsed: ParsedArgs = {
-    dir, json, online, failOn, requireProvenance, sbom,
+    dir, format, json: format === "json", online, failOn, requireProvenance, sbom,
     privateScopes, privatePackages, privateRegistries,
   };
   if (npmrcPath !== undefined) parsed.npmrcPath = npmrcPath;
@@ -248,7 +281,22 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+
+/**
+ * Repository-relative lockfile URI for SARIF locations: the scanned
+ * directory relative to the working directory when that stays inside
+ * the tree, else plain "package-lock.json" (an absolute or escaping
+ * path would not map onto the repository in code scanning).
+ */
+function sarifLockfileUri(dir: string): string {
+  const rel = isAbsolute(dir) ? relative(process.cwd(), dir) : dir;
+  const clean = rel.split("\\").join("/").replace(/^\.\//, "").replace(/\/$/, "");
+  if (clean === "" || clean === "." || clean.startsWith("../") || clean === "..") {
+    return "package-lock.json";
+  }
+  return `${clean}/package-lock.json`;
+}
 
 /**
  * Run the CLI. Returns the process exit code instead of calling
@@ -362,11 +410,28 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       const baseline = parseBaseline(readJson(args.baselinePath));
       const diff = diffBaseline(report, baseline);
       io.stdout(
-        `${args.json ? renderBaselineJsonReport(report, diff) : renderBaselineHumanReport(report, diff)}\n`,
+        `${
+          args.format === "sarif"
+            ? renderSarif(report, {
+                lockfileUri: sarifLockfileUri(args.dir),
+                baselineFingerprints: baseline.fingerprints,
+              })
+            : args.json
+              ? renderBaselineJsonReport(report, diff)
+              : renderBaselineHumanReport(report, diff)
+        }\n`,
       );
       return exitCodeForDiff(diff, args.failOn);
     }
-    io.stdout(`${args.json ? renderJsonReport(report) : renderHumanReport(report)}\n`);
+    io.stdout(
+      `${
+        args.format === "sarif"
+          ? renderSarif(report, { lockfileUri: sarifLockfileUri(args.dir) })
+          : args.json
+            ? renderJsonReport(report)
+            : renderHumanReport(report)
+      }\n`,
+    );
     return exitCodeFor(report, args.failOn);
   } catch (err) {
     io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);

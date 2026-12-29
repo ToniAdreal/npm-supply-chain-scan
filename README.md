@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 92 tests, all green
+npm test        # 101 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -20,6 +20,7 @@ Scan any npm project directory:
 npm run build
 node dist/src/cli.js /path/to/project            # human-readable report
 node dist/src/cli.js /path/to/project --json     # machine-readable report
+node dist/src/cli.js /path/to/project --format sarif  # SARIF 2.1.0 for GitHub code scanning
 node dist/src/cli.js /path/to/project --online   # also fetch registry metadata
 node dist/src/cli.js /path/to/project --fail-on medium
 node dist/src/cli.js /path/to/project --policy policy.json   # SPDX license gate
@@ -220,6 +221,39 @@ findings: 1 (high 1, medium 0, low 0, info 0)
 
 The same explanation is in the JSON report under each finding's `dependencyPath` (structured `path` steps, `directAncestor`, `lockPath`), and in baseline mode's new-findings section. The library exports `explainDependencyPaths` / `buildDependencyGraph` / `remediationFor` / `formatDependencyPath` for embedding.
 
+## SARIF export (GitHub code scanning)
+
+`--format sarif` (or `renderSarif` / `buildSarif` in the library) renders the report as [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), the format GitHub code scanning and enterprise SIEMs ingest, so findings land in the repository Security tab instead of only in CI logs. Rule ids are the scanner's own stable ids, listed in the tool driver only when they fired; severity maps to SARIF level as high=`error`, medium=`warning`, low=`note`, info=`none` (this scanner has no critical severity; advisory CRITICAL labels already gate as high). Each result's `partialFingerprints` value is the baseline fingerprint verbatim, so re-uploads dedupe against the same alerts and a baseline-accepted finding keeps one identity across both systems. With `--baseline`, results are additionally marked `baselineState: "unchanged"` or `"new"` and the exit code still comes from the baseline diff; without it, `--fail-on` gates exactly as in human/JSON mode. Output carries no timestamps and renders byte-identical for the same report, and an empty report is a valid empty log, so uploading a clean scan clears this tool's prior alerts.
+
+The location is the lockfile record, not a source line: the artifact URI is the scanned `package-lock.json` (repository-relative when you scan a subdirectory), `region.startLine` is a file-level anchor because SARIF consumers require a region, and the snippet plus result properties carry the actual lock path (`node_modules/...`), the dependency path, and the remediation. No line number inside the lockfile is claimed.
+
+Worked example — the committed fixture, real output (trimmed):
+
+```bash
+node dist/src/cli.js fixtures/demo-project --format sarif > results.sarif
+# exit code 1: the high typosquat trips the default gate
+```
+
+```json
+{
+  "ruleId": "typosquat",
+  "level": "error",
+  "message": { "text": "lodahs looks like a typosquat of lodash; verify this is the package you meant to install. Evidence: edit distance 1 from popular package \"lodash\" path: demo-project > lodahs@1.0.0 (direct dependency) — remediation: lodahs is a direct dependency; upgrade or remove it in package.json" },
+  "partialFingerprints": { "npm-supply-chain-scan/fingerprint/v1": "d79dfa8c50bfc4b4ebf5452cb5d662bb" }
+}
+```
+
+Uploading is your CI's step, for example with the codeql-action (this scanner only writes the file; it does not upload anything itself):
+
+```yaml
+- run: node dist/src/cli.js . --format sarif > results.sarif
+  continue-on-error: true   # findings exit 1; the upload should still run
+- uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: results.sarif
+    category: npm-supply-chain-scan
+```
+
 ## Typosquat guards
 
 Naive edit-distance matching false-positives constantly, so the matcher refuses to flag when:
@@ -263,6 +297,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - Dependency paths follow the lockfile's recorded declarations (`dependencies` / `optionalDependencies`), not a runtime module-loading graph: `peerDependencies` do not introduce a package and are not edges, and an orphan lock entry is named as such rather than given an invented path.
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
+- SARIF locations anchor on the lockfile as a whole (`startLine` 1) with the lock path in the snippet and properties; they are not source-line locations, and uploading to code scanning is the caller's CI step, not something this tool does.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
 - Provenance metadata checks compare declared signals (attestation presence, source-repository consistency). Supplied attestation bundles are verified offline as a DSSE/in-toto subset against a caller-pinned key; Rekor transparency-log entries, the Fulcio certificate chain, and signing time are not verified, and bundles are never fetched.
 
@@ -270,7 +305,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (92 tests)
+npm test          # builds, then runs node:test suites (101 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

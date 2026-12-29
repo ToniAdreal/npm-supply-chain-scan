@@ -21,7 +21,7 @@ export {
   type TyposquatMatch,
 } from "./scan.js";
 export { POPULAR_PACKAGES, POPULAR_SCOPED_PACKAGES } from "./popular.js";
-export { parseArgs, runCli, fetchMetadata, readInstalledPackages, USAGE, type CliIo, type ParsedArgs } from "./cli.js";
+export { parseArgs, runCli, fetchMetadata, readInstalledPackages, USAGE, type CliIo, type ParsedArgs, type ReportFormat } from "./cli.js";
 export {
   evaluateLicense,
   isCopyleftLicense,
@@ -109,3 +109,16 @@ export {
   type DependencyPathExplanation,
   type PathStep,
 } from "./paths.js";
+export {
+  SARIF_FINGERPRINT_KEY,
+  SARIF_SCHEMA,
+  SARIF_VERSION,
+  buildSarif,
+  renderSarif,
+  sarifLevelForSeverity,
+  type SarifLevel,
+  type SarifLog,
+  type SarifOptions,
+  type SarifResult,
+  type SarifRule,
+} from "./sarif.js";
