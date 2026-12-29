@@ -12,6 +12,13 @@ import {
   type LicensePolicy,
 } from "./policy.js";
 import {
+  explainDependencyPaths,
+  explanationForPackage,
+  formatDependencyPath,
+  remediationFor,
+  type DependencyPathExplanation,
+} from "./paths.js";
+import {
   checkDependencyConfusion,
   parseNpmrc,
   type DependencyConfusionPolicy,
@@ -58,6 +65,15 @@ export interface Finding {
   /** The concrete input that triggered the rule, quoted so a human can re-check it. */
   evidence: string;
   message: string;
+  /**
+   * Shortest introduction path from the root, direct/transitive/orphan
+   * classification, and named remediation (see paths.ts). Present on
+   * package-level findings when a lockfile was scanned; absent for
+   * lockfile-drift, whose package is by definition not in the graph.
+   * Deliberately not part of the baseline fingerprint: a path change
+   * alone must not re-flag an accepted finding as new.
+   */
+  dependencyPath?: DependencyPathExplanation;
 }
 
 export interface LockEntry {
@@ -376,6 +392,7 @@ export function scanProject(input: ScanInput): ScanReport {
     if (!byName.has(entry.name)) byName.set(entry.name, entry);
   }
   const findings: Finding[] = [];
+  const fixedVersionByFinding = new Map<Finding, string>();
   const attestationVerdicts = new Map<string, AttestationVerdict>();
   if (input.attestations !== undefined) {
     for (const [name, attestation] of Object.entries(input.attestations)) {
@@ -584,7 +601,7 @@ export function scanProject(input: ScanInput): ScanReport {
     for (const match of matchAdvisories(unique, advisories)) {
       const aliasText = match.aliases.length > 0 ? ` (${match.aliases.join(", ")})` : "";
       const fixText = match.fixedVersion ? `; fixed in ${match.fixedVersion}` : "; no fixed version declared";
-      findings.push({
+      const vulnFinding: Finding = {
         ruleId: "known-vulnerability",
         severity: match.severity,
         packageName: match.packageName,
@@ -594,7 +611,9 @@ export function scanProject(input: ScanInput): ScanReport {
         message: `${match.packageName}@${match.version} is affected by ${match.advisoryId}` +
           (match.summary ? `: ${match.summary}` : "") +
           (match.fixedVersion ? ` Upgrade to ${match.fixedVersion} or later.` : " No fixed version is declared in the advisory."),
-      });
+      };
+      if (match.fixedVersion) fixedVersionByFinding.set(vulnFinding, match.fixedVersion);
+      findings.push(vulnFinding);
     }
   }
 
@@ -626,6 +645,22 @@ export function scanProject(input: ScanInput): ScanReport {
           message: `${name} is declared but not locked; the installed tree does not match the manifests.`,
         });
       }
+    }
+  }
+
+  // Attach dependency-path explanations (paths.ts): every package-level
+  // finding names how the package was introduced and what to upgrade.
+  // lockfile-drift is excluded — its package is absent from the graph.
+  if (input.lockfile !== undefined) {
+    const explanations = explainDependencyPaths(input.lockfile, input.packageJson);
+    for (const f of findings) {
+      if (f.ruleId === "lockfile-drift") continue;
+      const explanation = explanationForPackage(explanations, f.packageName, f.version);
+      if (explanation === undefined) continue;
+      f.dependencyPath = {
+        ...explanation,
+        remediation: remediationFor(explanation, fixedVersionByFinding.get(f)),
+      };
     }
   }
 
@@ -663,6 +698,7 @@ export function renderHumanReport(report: ScanReport): string {
     const where = f.version ? `${f.packageName}@${f.version}` : f.packageName;
     lines.push(`[${f.severity.toUpperCase()}] ${f.ruleId} ${where} — ${f.evidence}`);
     lines.push(`    ${f.message}`);
+    if (f.dependencyPath) lines.push(`    ${formatDependencyPath(f.dependencyPath)}`);
   }
   return lines.join("\n");
 }

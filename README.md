@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 78 tests, all green
+npm test        # 92 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -43,8 +43,10 @@ npm-supply-chain-scan: 3 locked package(s) scanned
 findings: 2 (high 1, medium 1, low 0, info 0)
 [HIGH] typosquat lodahs@1.0.0 — edit distance 1 from popular package "lodash"
     lodahs looks like a typosquat of lodash; verify this is the package you meant to install.
+    path: demo-project > lodahs@1.0.0 (direct dependency) — remediation: lodahs is a direct dependency; upgrade or remove it in package.json
 [MEDIUM] install-script lodahs@1.0.0 — scripts: (lockfile hasInstallScript)
     lodahs runs code during install; review the script before trusting this dependency.
+    path: demo-project > lodahs@1.0.0 (direct dependency) — remediation: lodahs is a direct dependency; upgrade or remove it in package.json
 ```
 
 The same CLI pointed at this repository itself reports `findings: 0` over its 24 locked packages.
@@ -202,6 +204,22 @@ A baseline is an explicit record that existing risks were reviewed and accepted 
 
 This is offline matching against records you supply, for example an OSV.dev or GHSA export committed next to the lockfile. It does not fetch advisories and does not claim database completeness: no match means no *supplied* advisory covers the tree. The library exports `parseOsvAdvisories` / `matchAdvisories` / `compareVersions` for embedding.
 
+## Dependency-path explanation and remediation
+
+A package-level finding is only half an answer when the package is transitive: "vuln@1.0.0 is affected by GHSA-…" still leaves the reader to work out who pulled it in and which direct dependency to upgrade. So every package-level finding now carries a `dependencyPath`: the shortest introduction path from the project root through the lockfile's declared dependency graph, whether the copy is a direct or transitive dependency, the direct ancestor that brings it in, and a named remediation. The graph is built from lockfileVersion 1, 2, and 3 alike; nested copies of one name at different versions are distinct nodes keyed by lockfile path, and declared names resolve to the nearest enclosing `node_modules` copy the way Node resolves them. Shortest paths are breadth-first, with equal-length ties broken to the lexicographically smallest path so reports are deterministic. For `known-vulnerability` findings the remediation uses the advisory's fixed version: a direct dependency is told its upgrade target, a transitive copy names the direct ancestor to upgrade (to a release that pulls the fixed version, or pin an override — the scanner does not claim the ancestor upgrade is guaranteed to do so). A locked copy no declaration reaches is reported as an orphan with no invented path, and `lockfile-drift` findings carry no path at all, since their package is absent from the graph. The path is deliberately excluded from the baseline fingerprint: the same vulnerable copy arriving through a different ancestor after a refactor is the same accepted risk, not a new finding.
+
+Worked example — a project whose direct dependency `alpha` pulls in the vulnerable `vuln@1.0.0`, scanned with a supplied OSV advisory fixed in 1.2.3. Real output:
+
+```text
+npm-supply-chain-scan: 2 locked package(s) scanned
+findings: 1 (high 1, medium 0, low 0, info 0)
+[HIGH] known-vulnerability vuln@1.0.0 — GHSA-test-0001 affects >=0 <1.2.3; fixed in 1.2.3
+    vuln@1.0.0 is affected by GHSA-test-0001: Prototype pollution in vuln Upgrade to 1.2.3 or later.
+    path: demo > alpha@1.0.0 > vuln@1.0.0 (transitive) — remediation: upgrade direct dependency alpha@1.0.0 to a release that pulls vuln 1.2.3 or later, or pin vuln with an override
+```
+
+The same explanation is in the JSON report under each finding's `dependencyPath` (structured `path` steps, `directAncestor`, `lockPath`), and in baseline mode's new-findings section. The library exports `explainDependencyPaths` / `buildDependencyGraph` / `remediationFor` / `formatDependencyPath` for embedding.
+
 ## Typosquat guards
 
 Naive edit-distance matching false-positives constantly, so the matcher refuses to flag when:
@@ -242,6 +260,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
 - Dependency-confusion checks cover only declared-private names/scopes and recorded origins (lockfile `resolved` URLs, `.npmrc` registry mappings). Whether a shadowing package exists on the public registry right now needs a network lookup this tool does not do.
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
+- Dependency paths follow the lockfile's recorded declarations (`dependencies` / `optionalDependencies`), not a runtime module-loading graph: `peerDependencies` do not introduce a package and are not edges, and an orphan lock entry is named as such rather than given an invented path.
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
@@ -251,7 +270,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (78 tests)
+npm test          # builds, then runs node:test suites (92 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

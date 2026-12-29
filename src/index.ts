@@ -98,3 +98,14 @@ export {
   type DependencyConfusionPolicy,
   type ParsedNpmrc,
 } from "./confusion.js";
+export {
+  buildDependencyGraph,
+  explainDependencyPaths,
+  explanationForPackage,
+  formatDependencyPath,
+  remediationFor,
+  type DependencyGraph,
+  type DependencyGraphNode,
+  type DependencyPathExplanation,
+  type PathStep,
+} from "./paths.js";

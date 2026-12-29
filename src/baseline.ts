@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { SEVERITY_RANK, type Finding, type ScanReport, type Severity } from "./scan.js";
+import { formatDependencyPath } from "./paths.js";
 
 /**
  * Baseline diff mode: fingerprint every finding, record the set in a
@@ -58,7 +59,10 @@ export function normalizeEvidence(evidence: string): string {
 /**
  * Stable fingerprint of a finding: rule + package + version + evidence
  * hash. A version bump is a new finding (the risk was re-accepted for
- * new code, or not), while evidence line drift is not.
+ * new code, or not), while evidence line drift is not. The dependency
+ * path is deliberately excluded: the same vulnerable copy arriving
+ * through a different ancestor after a refactor is the same accepted
+ * risk, not a new finding.
  */
 export function fingerprintFinding(finding: Finding): string {
   const material = [
@@ -248,6 +252,7 @@ export function renderBaselineHumanReport(report: ScanReport, diff: BaselineDiff
   for (const f of diff.newFindings) {
     lines.push(`  ${findingLine(f)}`);
     lines.push(`      ${f.message}`);
+    if (f.dependencyPath) lines.push(`      ${formatDependencyPath(f.dependencyPath)}`);
   }
   lines.push("existing findings (in baseline, not gating):");
   if (diff.existingFindings.length === 0) lines.push("  none");
