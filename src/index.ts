@@ -122,3 +122,19 @@ export {
   type SarifResult,
   type SarifRule,
 } from "./sarif.js";
+export {
+  breakingLevelBetween,
+  planUpgrades,
+  renderUpgradePlan,
+  upgradeFindingsFromMatches,
+  type BreakingLevel,
+  type UnresolvableFinding,
+  type UnresolvableReason,
+  type UpgradeFindingInput,
+  type UpgradePlan,
+  type UpgradePlanInput,
+  type UpgradePlanOptions,
+  type UpgradeRequirement,
+  type UpgradeStep,
+  type UpgradeStepKind,
+} from "./upgrade-plan.js";

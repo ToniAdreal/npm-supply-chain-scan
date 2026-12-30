@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 101 tests, all green
+npm test        # 113 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -221,6 +221,22 @@ findings: 1 (high 1, medium 0, low 0, info 0)
 
 The same explanation is in the JSON report under each finding's `dependencyPath` (structured `path` steps, `directAncestor`, `lockPath`), and in baseline mode's new-findings section. The library exports `explainDependencyPaths` / `buildDependencyGraph` / `remediationFor` / `formatDependencyPath` for embedding.
 
+## Minimal upgrade plan
+
+Per-finding remediation names one action per finding, so a direct dependency pulling in three vulnerable packages reads as three chores, and two advisories against one direct dependency read as two different targets. `--upgrade-plan` (with `--advisories`, human format) collapses the advisory findings into the smallest ordered set of actions: findings sharing one direct ancestor merge into a single step listing every transitive package that must reach its fixed version; a direct dependency with several advisories gets one target, the smallest version satisfying every fixed version (each fixed version is a lower bound, so that is their maximum); a vulnerable copy reachable through two or more direct ancestors becomes a named `override` pin step, because upgrading any one ancestor leaves the other paths vulnerable; and findings no upgrade can clear are named unresolvable with a reason (`no-fixed-version`, `orphan`, `not-in-lockfile`, `fixed-version-not-above-locked`) instead of being dropped. Steps sort safest-first: non-breaking before breaking, then by findings eliminated, then by name. Breaking follows semver from the locked version to the required version, including the 0.x rule that a minor bump may break. With `--baseline`, only new findings are planned and baseline-existing ones are counted as skipped; the exit code still comes from the scan or baseline diff, unchanged.
+
+Worked example — `alpha` pulls in two vulnerable packages, `beta` is itself vulnerable across a major. Real output (plan section only):
+
+```text
+upgrade plan: 2 step(s) clearing 3 of 3 finding(s), 1 breaking
+  1. [upgrade-ancestor] upgrade direct dependency alpha@1.4.0 to a release that pulls other 2.1.0 or later, vuln 1.3.0 or later, or pin the transitive package(s) with an override (minor; 2 finding(s); GHSA-1111, GHSA-2222)
+       requires other@2.0.0 -> 2.1.0 or later (minor; GHSA-2222)
+       requires vuln@1.0.0 -> 1.3.0 or later (minor; GHSA-1111)
+  2. [upgrade-direct] upgrade direct dependency beta@1.0.0 to 2.0.0 or later (BREAKING; 1 finding(s); GHSA-3333)
+```
+
+The plan is computed from the lockfile graph and the supplied fixed versions only: it does not query a registry, so an ancestor step cannot name which ancestor release pulls the fixed transitive version, and nothing is edited for you. The library exports `planUpgrades` / `renderUpgradePlan` / `upgradeFindingsFromMatches` / `breakingLevelBetween` for embedding; `onlyNew` planning requires a baseline fingerprint on every finding and fails closed without one.
+
 ## SARIF export (GitHub code scanning)
 
 `--format sarif` (or `renderSarif` / `buildSarif` in the library) renders the report as [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), the format GitHub code scanning and enterprise SIEMs ingest, so findings land in the repository Security tab instead of only in CI logs. Rule ids are the scanner's own stable ids, listed in the tool driver only when they fired; severity maps to SARIF level as high=`error`, medium=`warning`, low=`note`, info=`none` (this scanner has no critical severity; advisory CRITICAL labels already gate as high). Each result's `partialFingerprints` value is the baseline fingerprint verbatim, so re-uploads dedupe against the same alerts and a baseline-accepted finding keeps one identity across both systems. With `--baseline`, results are additionally marked `baselineState: "unchanged"` or `"new"` and the exit code still comes from the baseline diff; without it, `--fail-on` gates exactly as in human/JSON mode. Output carries no timestamps and renders byte-identical for the same report, and an empty report is a valid empty log, so uploading a clean scan clears this tool's prior alerts.
@@ -298,6 +314,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - SARIF locations anchor on the lockfile as a whole (`startLine` 1) with the lock path in the snippet and properties; they are not source-line locations, and uploading to code scanning is the caller's CI step, not something this tool does.
+- The upgrade plan merges findings by direct ancestor and names minimal targets from supplied fixed versions; it does not query a registry, name the ancestor release that pulls a fixed transitive version, or edit package.json.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
 - Provenance metadata checks compare declared signals (attestation presence, source-repository consistency). Supplied attestation bundles are verified offline as a DSSE/in-toto subset against a caller-pinned key; Rekor transparency-log entries, the Fulcio certificate chain, and signing time are not verified, and bundles are never fetched.
 
@@ -305,7 +322,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (101 tests)
+npm test          # builds, then runs node:test suites (113 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

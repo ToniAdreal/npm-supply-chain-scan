@@ -4,6 +4,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   exitCodeFor,
+  parseLockfile,
   renderHumanReport,
   renderJsonReport,
   scanProject,
@@ -18,6 +19,7 @@ import { renderSbom } from "./sbom.js";
 import {
   buildBaseline,
   diffBaseline,
+  fingerprintFinding,
   exitCodeForDiff,
   parseBaseline,
   renderBaselineHumanReport,
@@ -25,6 +27,8 @@ import {
   summarizeBaselineUpdate,
 } from "./baseline.js";
 import { renderSarif } from "./sarif.js";
+import { matchAdvisories, parseOsvAdvisories } from "./osv.js";
+import { planUpgrades, renderUpgradePlan, upgradeFindingsFromMatches } from "./upgrade-plan.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -121,6 +125,7 @@ export interface ParsedArgs {
   policyPath?: string;
   requireProvenance: boolean;
   sbom: boolean;
+  upgradePlan: boolean;
   advisoriesPath?: string;
   attestationsPath?: string;
   baselinePath?: string;
@@ -141,6 +146,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let policyPath: string | undefined;
   let requireProvenance = false;
   let sbom = false;
+  let upgradePlan = false;
   let advisoriesPath: string | undefined;
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
@@ -174,6 +180,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     else if (arg === "--online") online = true;
     else if (arg === "--require-provenance") requireProvenance = true;
     else if (arg === "--sbom") sbom = true;
+    else if (arg === "--upgrade-plan") upgradePlan = true;
     else if (arg === "--policy") {
       const value = argv[++i] ?? "";
       if (value.length === 0) throw new Error("--policy expects a path to a JSON policy file");
@@ -264,11 +271,23 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (sbom && format === "sarif") {
     throw new Error("--sbom cannot be combined with --format sarif; choose one export");
   }
+  if (upgradePlan && advisoriesPath === undefined) {
+    throw new Error("--upgrade-plan needs --advisories: the plan is built from advisory fixed versions");
+  }
+  if (upgradePlan && format !== "human") {
+    throw new Error("--upgrade-plan is a human-report section; it cannot be combined with --format json/sarif");
+  }
+  if (upgradePlan && sbom) {
+    throw new Error("--upgrade-plan cannot be combined with --sbom; choose one export");
+  }
+  if (upgradePlan && writeBaselinePath !== undefined) {
+    throw new Error("--upgrade-plan cannot be combined with --write-baseline; write the baseline first, then plan against it with --baseline");
+  }
   if (writeBaselinePath !== undefined && format === "sarif") {
     throw new Error("--write-baseline cannot be combined with --format sarif; write the baseline first, then export SARIF against it with --baseline");
   }
   const parsed: ParsedArgs = {
-    dir, format, json: format === "json", online, failOn, requireProvenance, sbom,
+    dir, format, json: format === "json", online, failOn, requireProvenance, sbom, upgradePlan,
     privateScopes, privatePackages, privateRegistries,
   };
   if (npmrcPath !== undefined) parsed.npmrcPath = npmrcPath;
@@ -281,7 +300,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Repository-relative lockfile URI for SARIF locations: the scanned
@@ -296,6 +315,46 @@ function sarifLockfileUri(dir: string): string {
     return "package-lock.json";
   }
   return `${clean}/package-lock.json`;
+}
+
+
+/**
+ * Render the minimal upgrade plan section for --upgrade-plan. Matches
+ * are recomputed from the same lockfile + advisories the scan used;
+ * with a baseline diff, only new findings are planned (fingerprints
+ * come from the report's known-vulnerability findings).
+ */
+function upgradePlanSection(
+  input: ScanInput,
+  report: ReturnType<typeof scanProject>,
+  newFingerprints?: ReadonlySet<string>,
+): string {
+  const entries = parseLockfile(input.lockfile);
+  const unique = [...new Map(entries.map((e) => [`${e.name}@${e.version ?? ""}`, e])).values()];
+  const matches = matchAdvisories(unique, parseOsvAdvisories(input.advisories));
+  const findings = upgradeFindingsFromMatches(matches);
+  if (newFingerprints !== undefined) {
+    for (const finding of findings) {
+      const reportFinding = report.findings.find(
+        (f) =>
+          f.ruleId === "known-vulnerability" &&
+          f.packageName === finding.packageName &&
+          f.version === finding.version &&
+          finding.advisoryId !== undefined &&
+          f.evidence.startsWith(finding.advisoryId),
+      );
+      if (reportFinding !== undefined) finding.fingerprint = fingerprintFinding(reportFinding);
+    }
+  }
+  const plan = planUpgrades(
+    {
+      lockfile: input.lockfile,
+      ...(input.packageJson !== undefined ? { packageJson: input.packageJson } : {}),
+      findings,
+    },
+    newFingerprints !== undefined ? { onlyNew: true, newFingerprints } : {},
+  );
+  return renderUpgradePlan(plan);
 }
 
 /**
@@ -409,28 +468,36 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       // gating against a broken baseline would wave new risks through.
       const baseline = parseBaseline(readJson(args.baselinePath));
       const diff = diffBaseline(report, baseline);
+      const baselineText =
+        args.format === "sarif"
+          ? renderSarif(report, {
+              lockfileUri: sarifLockfileUri(args.dir),
+              baselineFingerprints: baseline.fingerprints,
+            })
+          : args.json
+            ? renderBaselineJsonReport(report, diff)
+            : renderBaselineHumanReport(report, diff);
       io.stdout(
-        `${
-          args.format === "sarif"
-            ? renderSarif(report, {
-                lockfileUri: sarifLockfileUri(args.dir),
-                baselineFingerprints: baseline.fingerprints,
-              })
-            : args.json
-              ? renderBaselineJsonReport(report, diff)
-              : renderBaselineHumanReport(report, diff)
-        }\n`,
+        `${baselineText}\n` +
+          (args.upgradePlan
+            ? `${upgradePlanSection(
+                input,
+                report,
+                new Set(diff.newFindings.map((f) => fingerprintFinding(f))),
+              )}\n`
+            : ""),
       );
       return exitCodeForDiff(diff, args.failOn);
     }
+    const reportText =
+      args.format === "sarif"
+        ? renderSarif(report, { lockfileUri: sarifLockfileUri(args.dir) })
+        : args.json
+          ? renderJsonReport(report)
+          : renderHumanReport(report);
     io.stdout(
-      `${
-        args.format === "sarif"
-          ? renderSarif(report, { lockfileUri: sarifLockfileUri(args.dir) })
-          : args.json
-            ? renderJsonReport(report)
-            : renderHumanReport(report)
-      }\n`,
+      `${reportText}\n` +
+        (args.upgradePlan ? `${upgradePlanSection(input, report)}\n` : ""),
     );
     return exitCodeFor(report, args.failOn);
   } catch (err) {
