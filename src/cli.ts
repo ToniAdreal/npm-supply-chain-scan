@@ -29,6 +29,7 @@ import {
 import { renderSarif } from "./sarif.js";
 import { matchAdvisories, parseOsvAdvisories } from "./osv.js";
 import { planUpgrades, renderUpgradePlan, upgradeFindingsFromMatches } from "./upgrade-plan.js";
+import { parseEpssScores, parseKevCatalog, prioritizeFindings, renderPrioritization } from "./prioritize.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -127,6 +128,8 @@ export interface ParsedArgs {
   sbom: boolean;
   upgradePlan: boolean;
   advisoriesPath?: string;
+  epssPath?: string;
+  kevPath?: string;
   attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
@@ -148,6 +151,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let sbom = false;
   let upgradePlan = false;
   let advisoriesPath: string | undefined;
+  let epssPath: string | undefined;
+  let kevPath: string | undefined;
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
@@ -198,6 +203,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const value = arg.slice("--advisories=".length);
       if (value.length === 0) throw new Error("--advisories expects a path to an OSV JSON file");
       advisoriesPath = value;
+    }
+    else if (arg === "--epss" || arg === "--kev" || arg.startsWith("--epss=") || arg.startsWith("--kev=")) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      const value = eq === -1 ? (argv[++i] ?? "") : arg.slice(eq + 1);
+      if (value.length === 0) throw new Error(`${flag} expects a path to a JSON file`);
+      if (flag === "--epss") epssPath = value;
+      else kevPath = value;
     }
     else if (arg === "--attestations") {
       const value = argv[++i] ?? "";
@@ -283,6 +296,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (upgradePlan && writeBaselinePath !== undefined) {
     throw new Error("--upgrade-plan cannot be combined with --write-baseline; write the baseline first, then plan against it with --baseline");
   }
+  if ((epssPath !== undefined || kevPath !== undefined) && advisoriesPath === undefined) {
+    throw new Error("--epss/--kev need --advisories: the queue prioritizes advisory matches");
+  }
+  if ((epssPath !== undefined || kevPath !== undefined) && format !== "human") {
+    throw new Error("--epss/--kev render a human-report queue section; they cannot be combined with --format json/sarif");
+  }
+  if ((epssPath !== undefined || kevPath !== undefined) && sbom) {
+    throw new Error("--epss/--kev cannot be combined with --sbom; choose one export");
+  }
+  if ((epssPath !== undefined || kevPath !== undefined) && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
+    throw new Error("--epss/--kev cannot be combined with --baseline/--write-baseline; prioritize the full advisory queue");
+  }
   if (writeBaselinePath !== undefined && format === "sarif") {
     throw new Error("--write-baseline cannot be combined with --format sarif; write the baseline first, then export SARIF against it with --baseline");
   }
@@ -293,6 +318,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (npmrcPath !== undefined) parsed.npmrcPath = npmrcPath;
   if (policyPath !== undefined) parsed.policyPath = policyPath;
   if (advisoriesPath !== undefined) parsed.advisoriesPath = advisoriesPath;
+  if (epssPath !== undefined) parsed.epssPath = epssPath;
+  if (kevPath !== undefined) parsed.kevPath = kevPath;
   if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
@@ -300,7 +327,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json] [--advisories osv.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Repository-relative lockfile URI for SARIF locations: the scanned
@@ -391,6 +418,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       // Malformed advisory files fail closed in scanProject (exit 2).
       input.advisories = readJson(args.advisoriesPath);
     }
+    // Malformed EPSS/KEV files fail closed (exit 2 via catch) before any
+    // report is printed, never silently prioritized without enrichment.
+    const epssScores = args.epssPath !== undefined ? parseEpssScores(readJson(args.epssPath)) : undefined;
+    const kevEntries = args.kevPath !== undefined ? parseKevCatalog(readJson(args.kevPath)) : undefined;
     if (args.attestationsPath !== undefined) {
       // Malformed attestation files fail closed (exit 2 via catch).
       input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
@@ -495,8 +526,20 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         : args.json
           ? renderJsonReport(report)
           : renderHumanReport(report);
+    let queueSection = "";
+    if (epssScores !== undefined || kevEntries !== undefined) {
+      const entries = parseLockfile(input.lockfile);
+      const unique = [...new Map(entries.map((e) => [`${e.name}@${e.version ?? ""}`, e])).values()];
+      const matches = matchAdvisories(unique, parseOsvAdvisories(input.advisories));
+      queueSection = `${renderPrioritization(prioritizeFindings(matches, {
+        ...(epssScores !== undefined ? { epss: epssScores } : {}),
+        ...(kevEntries !== undefined ? { kev: kevEntries } : {}),
+        ...(io.now ? { now: io.now } : {}),
+      }))}\n`;
+    }
     io.stdout(
       `${reportText}\n` +
+        queueSection +
         (args.upgradePlan ? `${upgradePlanSection(input, report)}\n` : ""),
     );
     return exitCodeFor(report, args.failOn);

@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 113 tests, all green
+npm test        # 120 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -29,6 +29,7 @@ node dist/src/cli.js /path/to/project --sbom     # CycloneDX 1.5 SBOM (subset) a
 node dist/src/cli.js /path/to/project --write-baseline baseline.json  # accept current findings
 node dist/src/cli.js /path/to/project --baseline baseline.json        # gate only on new findings
 node dist/src/cli.js /path/to/project --advisories osv.json          # match supplied OSV advisories
+node dist/src/cli.js /path/to/project --advisories osv.json --epss epss.json --kev kev.json  # prioritized remediation queue
 node dist/src/cli.js /path/to/project --require-provenance --attestations attestations.json  # verify supplied DSSE bundles offline
 node dist/src/cli.js /path/to/project --private-scope @acme --private-registry https://npm.acme.example  # dependency-confusion gate
 ```
@@ -237,6 +238,22 @@ upgrade plan: 2 step(s) clearing 3 of 3 finding(s), 1 breaking
 
 The plan is computed from the lockfile graph and the supplied fixed versions only: it does not query a registry, so an ancestor step cannot name which ancestor release pulls the fixed transitive version, and nothing is edited for you. The library exports `planUpgrades` / `renderUpgradePlan` / `upgradeFindingsFromMatches` / `breakingLevelBetween` for embedding; `onlyNew` planning requires a baseline fingerprint on every finding and fails closed without one.
 
+## EPSS / CISA KEV prioritization
+
+Severity alone makes an unworkable queue: every advisory gates high, so nothing is first. `--epss epss.json` and `--kev kev.json` (with `--advisories`, human format) re-order the advisory matches into a remediation queue using two caller-supplied offline feeds: FIRST EPSS exploitation probability (the API `{ "data": [...] }` shape, a bare array, or a CVE-keyed map) and the CISA Known Exploited Vulnerabilities catalog (`{ "vulnerabilities": [...] }`). Tiers are strongest-signal-wins: **P0** (1-day SLA) is KEV-listed with known ransomware use or a passed KEV due date; **P1** (7 days) is KEV-listed at all or EPSS >= 0.5; **P2** (30 days) is EPSS >= 0.1 or high severity without enrichment to downgrade it; **P3** (90 days) is the rest. Each entry carries an explainable 0-100 composite (severity 40/25/10 + EPSS x 40 + 20 when KEV-listed), its SLA due date, and the reasons in strongest-first order. A CVE with no supplied EPSS score is named as unscored, never read as zero risk, and an advisory with no CVE id is counted as unenrichable rather than dropped. Malformed or conflicting enrichment files fail closed with exit code 2 before any report prints.
+
+Worked example — two advisories, one KEV-listed with ransomware use and EPSS 0.85, one quiet (queue section only, run 2026-12-30):
+
+```text
+prioritized remediation queue: 2 finding(s) (P0 1, P1 0, P2 0, P3 1)
+  1. [P0] vuln@1.0.0 GHSA-test-0001 score 94 — SLA due 2026-12-31 (1d); upgrade to 1.2.3 or later
+       CISA KEV listed (CVE-2026-0060, added 2026-12-15) — known exploited in the wild; known ransomware campaign use; KEV due date 2027-01-05; EPSS 0.850 for CVE-2026-0060 (98.0th percentile); high advisory severity
+  2. [P3] other@2.0.0 GHSA-test-0002 score 25.08 — SLA due 2027-03-30 (90d); upgrade to 2.1.0 or later
+       EPSS 0.002 for CVE-2026-0061 (20.0th percentile); medium advisory severity
+```
+
+Nothing is fetched: absence from a supplied KEV catalog means "not in the catalog you supplied", not "never exploited", and the exit code still comes from the scan gate. The library exports `prioritizeFindings` / `parseEpssScores` / `parseKevCatalog` / `renderPrioritization` for embedding.
+
 ## SARIF export (GitHub code scanning)
 
 `--format sarif` (or `renderSarif` / `buildSarif` in the library) renders the report as [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), the format GitHub code scanning and enterprise SIEMs ingest, so findings land in the repository Security tab instead of only in CI logs. Rule ids are the scanner's own stable ids, listed in the tool driver only when they fired; severity maps to SARIF level as high=`error`, medium=`warning`, low=`note`, info=`none` (this scanner has no critical severity; advisory CRITICAL labels already gate as high). Each result's `partialFingerprints` value is the baseline fingerprint verbatim, so re-uploads dedupe against the same alerts and a baseline-accepted finding keeps one identity across both systems. With `--baseline`, results are additionally marked `baselineState: "unchanged"` or `"new"` and the exit code still comes from the baseline diff; without it, `--fail-on` gates exactly as in human/JSON mode. Output carries no timestamps and renders byte-identical for the same report, and an empty report is a valid empty log, so uploading a clean scan clears this tool's prior alerts.
@@ -314,6 +331,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - License evaluation covers an SPDX subset (ids with `AND` / `OR` and parentheses) and a hand-curated recognized-id list. It is a policy gate, not legal advice; unrecognized or unparseable license text is reported for a human to read.
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - SARIF locations anchor on the lockfile as a whole (`startLine` 1) with the lock path in the snippet and properties; they are not source-line locations, and uploading to code scanning is the caller's CI step, not something this tool does.
+- EPSS/KEV prioritization orders supplied advisory matches against supplied enrichment files only; unscored CVEs and advisories without CVE ids are named, not assumed safe, and KEV absence is catalog-relative.
 - The upgrade plan merges findings by direct ancestor and names minimal targets from supplied fixed versions; it does not query a registry, name the ancestor release that pulls a fixed transitive version, or edit package.json.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
 - Provenance metadata checks compare declared signals (attestation presence, source-repository consistency). Supplied attestation bundles are verified offline as a DSSE/in-toto subset against a caller-pinned key; Rekor transparency-log entries, the Fulcio certificate chain, and signing time are not verified, and bundles are never fetched.
@@ -322,7 +340,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (113 tests)
+npm test          # builds, then runs node:test suites (120 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

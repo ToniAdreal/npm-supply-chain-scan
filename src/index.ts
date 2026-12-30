@@ -138,3 +138,18 @@ export {
   type UpgradeStep,
   type UpgradeStepKind,
 } from "./upgrade-plan.js";
+export {
+  TIER_SLA_DAYS,
+  cvesOf,
+  normalizeCve,
+  parseEpssScores,
+  parseKevCatalog,
+  prioritizeFindings,
+  renderPrioritization,
+  type EpssScore,
+  type KevEntry,
+  type PrioritizationResult,
+  type PrioritizeOptions,
+  type PrioritizedFinding,
+  type PriorityTier,
+} from "./prioritize.js";
