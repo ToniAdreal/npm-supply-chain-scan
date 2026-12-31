@@ -30,6 +30,15 @@ import { renderSarif } from "./sarif.js";
 import { matchAdvisories, parseOsvAdvisories } from "./osv.js";
 import { planUpgrades, renderUpgradePlan, upgradeFindingsFromMatches } from "./upgrade-plan.js";
 import { parseEpssScores, parseKevCatalog, prioritizeFindings, renderPrioritization } from "./prioritize.js";
+import {
+  applyVexToQueue,
+  draftVexStatements,
+  evaluateVex,
+  parseVexStatements,
+  renderVexDocument,
+  renderVexEvaluation,
+  type VexEvaluation,
+} from "./vex.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -130,6 +139,9 @@ export interface ParsedArgs {
   advisoriesPath?: string;
   epssPath?: string;
   kevPath?: string;
+  vexPath?: string;
+  writeVexPath?: string;
+  vexAuthor?: string;
   attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
@@ -153,6 +165,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let advisoriesPath: string | undefined;
   let epssPath: string | undefined;
   let kevPath: string | undefined;
+  let vexPath: string | undefined;
+  let writeVexPath: string | undefined;
+  let vexAuthor: string | undefined;
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
@@ -211,6 +226,20 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (value.length === 0) throw new Error(`${flag} expects a path to a JSON file`);
       if (flag === "--epss") epssPath = value;
       else kevPath = value;
+    }
+    else if (
+      arg === "--vex" || arg === "--write-vex" || arg === "--vex-author" ||
+      arg.startsWith("--vex=") || arg.startsWith("--write-vex=") || arg.startsWith("--vex-author=")
+    ) {
+      const eq = arg.indexOf("=");
+      const flag = eq === -1 ? arg : arg.slice(0, eq);
+      const value = eq === -1 ? (argv[++i] ?? "") : arg.slice(eq + 1);
+      if (value.length === 0) {
+        throw new Error(flag === "--vex-author" ? "--vex-author expects an author name" : `${flag} expects a path to a VEX JSON file`);
+      }
+      if (flag === "--vex") vexPath = value;
+      else if (flag === "--write-vex") writeVexPath = value;
+      else vexAuthor = value;
     }
     else if (arg === "--attestations") {
       const value = argv[++i] ?? "";
@@ -308,6 +337,27 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if ((epssPath !== undefined || kevPath !== undefined) && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
     throw new Error("--epss/--kev cannot be combined with --baseline/--write-baseline; prioritize the full advisory queue");
   }
+  if ((vexPath !== undefined || writeVexPath !== undefined) && advisoriesPath === undefined) {
+    throw new Error("--vex/--write-vex need --advisories: statements judge advisory matches");
+  }
+  if (vexPath !== undefined && writeVexPath !== undefined) {
+    throw new Error("--vex and --write-vex cannot be combined; write drafts first, then gate against them with --vex");
+  }
+  if (writeVexPath !== undefined && vexAuthor === undefined) {
+    throw new Error("--write-vex needs --vex-author: drafted judgments carry a named author");
+  }
+  if ((vexPath !== undefined || writeVexPath !== undefined) && format !== "human") {
+    throw new Error("--vex/--write-vex are human-report modes; they cannot be combined with --format json/sarif");
+  }
+  if ((vexPath !== undefined || writeVexPath !== undefined) && sbom) {
+    throw new Error("--vex/--write-vex cannot be combined with --sbom; choose one export");
+  }
+  if ((vexPath !== undefined || writeVexPath !== undefined) && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
+    throw new Error("--vex/--write-vex cannot be combined with --baseline/--write-baseline in the CLI; compose them in the library (VEX first, baseline second)");
+  }
+  if (writeVexPath !== undefined && (epssPath !== undefined || kevPath !== undefined)) {
+    throw new Error("--write-vex cannot be combined with --epss/--kev; draft first, then prioritize with --vex");
+  }
   if (writeBaselinePath !== undefined && format === "sarif") {
     throw new Error("--write-baseline cannot be combined with --format sarif; write the baseline first, then export SARIF against it with --baseline");
   }
@@ -320,6 +370,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (advisoriesPath !== undefined) parsed.advisoriesPath = advisoriesPath;
   if (epssPath !== undefined) parsed.epssPath = epssPath;
   if (kevPath !== undefined) parsed.kevPath = kevPath;
+  if (vexPath !== undefined) parsed.vexPath = vexPath;
+  if (writeVexPath !== undefined) parsed.writeVexPath = writeVexPath;
+  if (vexAuthor !== undefined) parsed.vexAuthor = vexAuthor;
   if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
@@ -327,7 +380,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--vex vex.json] [--write-vex vex.json --vex-author name] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Repository-relative lockfile URI for SARIF locations: the scanned
@@ -422,6 +475,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     // report is printed, never silently prioritized without enrichment.
     const epssScores = args.epssPath !== undefined ? parseEpssScores(readJson(args.epssPath)) : undefined;
     const kevEntries = args.kevPath !== undefined ? parseKevCatalog(readJson(args.kevPath)) : undefined;
+    // Malformed VEX fails closed (exit 2 via catch) before any report
+    // prints: a broken suppression file never reads as "all suppressed".
+    const vexStatements = args.vexPath !== undefined ? parseVexStatements(readJson(args.vexPath)) : undefined;
     if (args.attestationsPath !== undefined) {
       // Malformed attestation files fail closed (exit 2 via catch).
       input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
@@ -474,6 +530,40 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       return 0;
     }
     const report = scanProject(input);
+    const advisoryMatches = () => {
+      const entries = parseLockfile(input.lockfile);
+      const unique = [...new Map(entries.map((e) => [`${e.name}@${e.version ?? ""}`, e])).values()];
+      return matchAdvisories(unique, parseOsvAdvisories(input.advisories));
+    };
+    if (args.writeVexPath !== undefined) {
+      // Draft under_investigation statements for uncovered matches and
+      // merge into any existing VEX file (parsed first, fail closed);
+      // analyst judgments already recorded are preserved verbatim.
+      const existing = existsSync(args.writeVexPath)
+        ? parseVexStatements(readJson(args.writeVexPath))
+        : [];
+      const matches = advisoryMatches();
+      const coveredKeys = new Set(
+        evaluateVex(matches, existing, io.now ? { now: io.now } : {})
+          .dispositions.filter((d) => d.status !== undefined || d.alerts.length > 0)
+          .map((d) => `${d.advisoryId}\0${d.packageName}@${d.version}`),
+      );
+      const drafts = draftVexStatements(
+        matches.filter((m) => !coveredKeys.has(`${m.advisoryId}\0${m.packageName}@${m.version}`)),
+        { author: args.vexAuthor as string, ...(io.now ? { now: io.now } : {}) },
+      );
+      const all = [...existing, ...drafts];
+      writeFileSync(
+        args.writeVexPath,
+        `${renderVexDocument(all, { author: args.vexAuthor as string, ...(io.now ? { now: io.now } : {}) })}\n`,
+        "utf8",
+      );
+      io.stdout(
+        `VEX written to ${args.writeVexPath}: ${all.length} statement(s) ` +
+          `(${existing.length} preserved, ${drafts.length} new under_investigation draft(s))\n`,
+      );
+      return 0;
+    }
     if (args.writeBaselinePath !== undefined) {
       // Accept current findings as the baseline. An existing baseline is
       // parsed first (malformed = fail closed, never overwritten blind)
@@ -526,22 +616,55 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         : args.json
           ? renderJsonReport(report)
           : renderHumanReport(report);
+    let vexEvaluation: VexEvaluation | undefined;
+    let vexSection = "";
+    if (vexStatements !== undefined) {
+      vexEvaluation = evaluateVex(advisoryMatches(), vexStatements, {
+        ...(kevEntries !== undefined ? { kev: kevEntries } : {}),
+        ...(io.now ? { now: io.now } : {}),
+      });
+      vexSection = `${renderVexEvaluation(vexEvaluation)}\n`;
+    }
     let queueSection = "";
     if (epssScores !== undefined || kevEntries !== undefined) {
-      const entries = parseLockfile(input.lockfile);
-      const unique = [...new Map(entries.map((e) => [`${e.name}@${e.version ?? ""}`, e])).values()];
-      const matches = matchAdvisories(unique, parseOsvAdvisories(input.advisories));
-      queueSection = `${renderPrioritization(prioritizeFindings(matches, {
+      const prioritized = prioritizeFindings(advisoryMatches(), {
         ...(epssScores !== undefined ? { epss: epssScores } : {}),
         ...(kevEntries !== undefined ? { kev: kevEntries } : {}),
         ...(io.now ? { now: io.now } : {}),
-      }))}\n`;
+      });
+      queueSection = `${renderPrioritization(
+        vexEvaluation !== undefined
+          ? applyVexToQueue(prioritized, vexEvaluation, io.now ? { now: io.now } : {})
+          : prioritized,
+      )}\n`;
     }
     io.stdout(
       `${reportText}\n` +
+        vexSection +
         queueSection +
         (args.upgradePlan ? `${upgradePlanSection(input, report)}\n` : ""),
     );
+    if (vexEvaluation !== undefined) {
+      // Valid not_affected judgments turn the gate off for exactly those
+      // known-vulnerability findings; every other finding gates as before.
+      const suppressed = vexEvaluation.dispositions.filter(
+        (d) => !d.gating && d.suppressedBy.includes("vex"),
+      );
+      const gatedReport = {
+        ...report,
+        findings: report.findings.filter(
+          (f) =>
+            !suppressed.some(
+              (d) =>
+                f.ruleId === "known-vulnerability" &&
+                f.packageName === d.packageName &&
+                f.version === d.version &&
+                f.evidence.startsWith(d.advisoryId),
+            ),
+        ),
+      };
+      return exitCodeFor(gatedReport, args.failOn);
+    }
     return exitCodeFor(report, args.failOn);
   } catch (err) {
     io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);

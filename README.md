@@ -254,6 +254,24 @@ prioritized remediation queue: 2 finding(s) (P0 1, P1 0, P2 0, P3 1)
 
 Nothing is fetched: absence from a supplied KEV catalog means "not in the catalog you supplied", not "never exploited", and the exit code still comes from the scan gate. The library exports `prioritizeFindings` / `parseEpssScores` / `parseKevCatalog` / `renderPrioritization` for embedding.
 
+## VEX statements and suppression governance
+
+An advisory match says a locked version is in a vulnerable range; a VEX (Vulnerability Exploitability eXchange) statement is an analyst's judgment about that match in this product. `--vex vex.json` (with `--advisories`, human format) evaluates statements against the matches and turns the gate off for exactly the findings a current, justified `not_affected` statement covers — suppressed findings stay listed and named, never silently dropped. Governance is fail-closed: `not_affected` without a justification code (`component_not_present`, `vulnerable_code_not_present`, `vulnerable_code_not_in_execute_path`, `vulnerable_code_cannot_be_controlled_by_adversary`, `inline_mitigations_already_exist`) is refused at parse time; an expired statement stops suppressing and the alert returns named `VEX_EXPIRED` (the expiry instant itself is already expired); a `not_affected` claim on a CISA KEV-listed CVE (when `--kev` is supplied) is a named `VEX_KEV_CONFLICT` and does not suppress; `under_investigation` still gates and ages into `VEX_INVESTIGATION_OVERDUE` past a 30-day budget; a `fixed` claim against a version that still matches is `VEX_FIXED_BUT_MATCHED`. The newest statement covering a match governs, same-timestamp disagreement fails closed, and statements covering no current match are listed as orphans to prune. With `--epss`/`--kev`, suppressed findings leave the prioritization queue and overdue investigations or KEV conflicts bump one tier. In the library, VEX composes with the baseline in a pinned order (VEX first, baseline second, both suppressors named, VEX alerts visible either way).
+
+`--write-vex vex.json --vex-author you@example.com` drafts `under_investigation` statements (with a 30-day expiry) for uncovered matches and merges them into the file without clobbering judgments already recorded; analysts then edit status and justification. Input accepts an OpenVEX-shaped document (`vulnerability.name`, `products[].@id` npm purls) or a flat statement array; export is OpenVEX-shaped with `x-author` / `x-expires-at` governance extensions, and export-then-reimport is lossless.
+
+Worked example — one justified suppression, one stale investigation (VEX section only, run 2026-12-31):
+
+```text
+VEX governance: 2 advisory match(es), 1 gating, 1 suppressed by VEX, 0 by baseline, 0 uncovered, 1 governance alert(s)
+  [GATES] other@2.0.0 GHSA-test-0002 — under_investigation — VEX_INVESTIGATION_OVERDUE
+       VEX under_investigation by analyst@example.com for 60d (budget 30d) — overdue, escalate the judgment; gates
+  [suppressed (vex)] vuln@1.0.0 GHSA-test-0001 — not_affected
+       VEX not_affected (vulnerable_code_not_in_execute_path) by analyst@example.com: parser entry point is never imported — valid until 2027-03-01T00:00:00.000Z
+```
+
+The library exports `parseVexStatements` / `evaluateVex` / `draftVexStatements` / `renderVexDocument` / `applyVexToQueue` / `renderVexEvaluation` for embedding.
+
 ## SARIF export (GitHub code scanning)
 
 `--format sarif` (or `renderSarif` / `buildSarif` in the library) renders the report as [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), the format GitHub code scanning and enterprise SIEMs ingest, so findings land in the repository Security tab instead of only in CI logs. Rule ids are the scanner's own stable ids, listed in the tool driver only when they fired; severity maps to SARIF level as high=`error`, medium=`warning`, low=`note`, info=`none` (this scanner has no critical severity; advisory CRITICAL labels already gate as high). Each result's `partialFingerprints` value is the baseline fingerprint verbatim, so re-uploads dedupe against the same alerts and a baseline-accepted finding keeps one identity across both systems. With `--baseline`, results are additionally marked `baselineState: "unchanged"` or `"new"` and the exit code still comes from the baseline diff; without it, `--fail-on` gates exactly as in human/JSON mode. Output carries no timestamps and renders byte-identical for the same report, and an empty report is a valid empty log, so uploading a clean scan clears this tool's prior alerts.
@@ -332,6 +350,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - SARIF locations anchor on the lockfile as a whole (`startLine` 1) with the lock path in the snippet and properties; they are not source-line locations, and uploading to code scanning is the caller's CI step, not something this tool does.
 - EPSS/KEV prioritization orders supplied advisory matches against supplied enrichment files only; unscored CVEs and advisories without CVE ids are named, not assumed safe, and KEV absence is catalog-relative.
+- VEX is the exchange and governance layer for analyst exploitability judgments, not a judge of them: this tool checks that a suppression is justified, current, and uncontradicted by the supplied KEV catalog, never that the underlying claim is true. A KEV conflict can only be detected when `--kev` is supplied.
 - The upgrade plan merges findings by direct ancestor and names minimal targets from supplied fixed versions; it does not query a registry, name the ancestor release that pulls a fixed transitive version, or edit package.json.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.
 - Provenance metadata checks compare declared signals (attestation presence, source-repository consistency). Supplied attestation bundles are verified offline as a DSSE/in-toto subset against a caller-pinned key; Rekor transparency-log entries, the Fulcio certificate chain, and signing time are not verified, and bundles are never fetched.
@@ -340,7 +359,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (120 tests)
+npm test          # builds, then runs node:test suites (135 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```
