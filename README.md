@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 120 tests, all green
+npm test        # 150 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -32,6 +32,7 @@ node dist/src/cli.js /path/to/project --advisories osv.json          # match sup
 node dist/src/cli.js /path/to/project --advisories osv.json --epss epss.json --kev kev.json  # prioritized remediation queue
 node dist/src/cli.js /path/to/project --require-provenance --attestations attestations.json  # verify supplied DSSE bundles offline
 node dist/src/cli.js /path/to/project --private-scope @acme --private-registry https://npm.acme.example  # dependency-confusion gate
+node dist/src/cli.js /path/to/project --scorecards scorecards.json  # OpenSSF Scorecard posture gate
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -272,6 +273,26 @@ VEX governance: 2 advisory match(es), 1 gating, 1 suppressed by VEX, 0 by baseli
 
 The library exports `parseVexStatements` / `evaluateVex` / `draftVexStatements` / `renderVexDocument` / `applyVexToQueue` / `renderVexEvaluation` for embedding.
 
+## OpenSSF Scorecard ingestion gate
+
+`--scorecards scorecards.json` (human format) gates locked packages on OpenSSF Scorecard results the caller already collected — from the Scorecard API, a CI artifact, or anywhere else; this tool never fetches them and never recomputes the aggregate, because Scorecard's weighting is Scorecard's to change. The file is `{ policy, scorecards: [{ package, expectedRepo?, scorecard }] }` (a bare entry array, or a package-to-scorecard map, also parse). Defaults: aggregate at least 6, `Dangerous-Workflow` must be 10, `Vulnerabilities` and `Maintained` at least 1, scorecards at most 90 days old, and coverage required for every locked package. Supplying `checkMinimums` replaces the default check minimums entirely.
+
+The gate fails closed, with every violation named: a missing scorecard gates (`SCORECARD_MISSING`, absence of evidence is not good posture), a scorecard for a different repository than the package's expected/declared one does not count (`SCORECARD_REPO_MISMATCH`, with `git+https://`, `git@`, `.git`, and case spellings normalized), stale and future-dated cards gate (`SCORECARD_STALE` / `SCORECARD_FUTURE_DATED`), an inconclusive `-1` on a minimum-bearing check gates instead of being averaged away (`SCORECARD_CHECK_INCONCLUSIVE`, downgradable to a warning in policy), and a minimum-bearing check absent from the card gates (`SCORECARD_CHECK_MISSING`). Unknown check names warn without gating, so a newer Scorecard does not break the gate. The newest card per package governs; two same-date cards that disagree fail closed. The only way past a violation is a waiver naming the package, the exact violation (and check, for check-level violations), a justification, an author, and an expiry — an expired waiver stops waiving and is named. Entries matching no locked package are listed as orphans.
+
+Worked example — one failing posture, one waived internal package (run 2027-01-01):
+
+```text
+scorecard gate: 2 package(s) evaluated, 0 pass, 1 fail, 1 waived, 0 missing, 1 gating
+[FAIL] widget@1.2.3 — aggregate 4.2 (github.com/acme/widget, 2026-12-15, 17 day(s) old)
+    gating SCORECARD_AGGREGATE_BELOW_MIN: aggregate score 4.2 is below the minimum 6 (github.com/acme/widget)
+    gating SCORECARD_CHECK_BELOW_MIN/Dangerous-Workflow: check Dangerous-Workflow scored 0, below the policy minimum 10 — pull_request_target with checkout
+    inconclusive checks: Fuzzing
+[WAIVED] left-pad@1.3.0
+    waived SCORECARD_MISSING: no scorecard supplied for left-pad; absence of evidence gates (waived by platform@example.com)
+```
+
+The library exports `parseScorecardFile` / `evaluateScorecards` / `renderScorecardGate` / `exitCodeForScorecardGate` / `normalizeRepoRef` for embedding.
+
 ## SARIF export (GitHub code scanning)
 
 `--format sarif` (or `renderSarif` / `buildSarif` in the library) renders the report as [SARIF 2.1.0](https://sarifweb.azurewebsites.net/), the format GitHub code scanning and enterprise SIEMs ingest, so findings land in the repository Security tab instead of only in CI logs. Rule ids are the scanner's own stable ids, listed in the tool driver only when they fired; severity maps to SARIF level as high=`error`, medium=`warning`, low=`note`, info=`none` (this scanner has no critical severity; advisory CRITICAL labels already gate as high). Each result's `partialFingerprints` value is the baseline fingerprint verbatim, so re-uploads dedupe against the same alerts and a baseline-accepted finding keeps one identity across both systems. With `--baseline`, results are additionally marked `baselineState: "unchanged"` or `"new"` and the exit code still comes from the baseline diff; without it, `--fail-on` gates exactly as in human/JSON mode. Output carries no timestamps and renders byte-identical for the same report, and an empty report is a valid empty log, so uploading a clean scan clears this tool's prior alerts.
@@ -350,6 +371,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The SBOM export is a CycloneDX 1.5 subset (components, licenses, hashes, dependency edges). Hashes are transcribed from the lockfile, not recomputed from tarballs.
 - SARIF locations anchor on the lockfile as a whole (`startLine` 1) with the lock path in the snippet and properties; they are not source-line locations, and uploading to code scanning is the caller's CI step, not something this tool does.
 - EPSS/KEV prioritization orders supplied advisory matches against supplied enrichment files only; unscored CVEs and advisories without CVE ids are named, not assumed safe, and KEV absence is catalog-relative.
+- Scorecard gating judges supplied Scorecard JSON only: scores are transcribed, never fetched or recomputed, and a passing gate means the supplied cards meet policy, not that the repositories are secure today. Repository identity is string-normalized comparison, not proof the package was built from that repository (that is what provenance attestation is for).
 - VEX is the exchange and governance layer for analyst exploitability judgments, not a judge of them: this tool checks that a suppression is justified, current, and uncontradicted by the supplied KEV catalog, never that the underlying claim is true. A KEV conflict can only be detected when `--kev` is supplied.
 - The upgrade plan merges findings by direct ancestor and names minimal targets from supplied fixed versions; it does not query a registry, name the ancestor release that pulls a fixed transitive version, or edit package.json.
 - A baseline records accepted risk; it is not evidence the risk is gone. Existing findings remain counted and listed in baseline mode.

@@ -39,6 +39,12 @@ import {
   renderVexEvaluation,
   type VexEvaluation,
 } from "./vex.js";
+import {
+  evaluateScorecards,
+  exitCodeForScorecardGate,
+  parseScorecardFile,
+  renderScorecardGate,
+} from "./scorecard.js";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -142,6 +148,7 @@ export interface ParsedArgs {
   vexPath?: string;
   writeVexPath?: string;
   vexAuthor?: string;
+  scorecardsPath?: string;
   attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
@@ -168,6 +175,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let vexPath: string | undefined;
   let writeVexPath: string | undefined;
   let vexAuthor: string | undefined;
+  let scorecardsPath: string | undefined;
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
@@ -249,6 +257,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       const value = arg.slice("--attestations=".length);
       if (value.length === 0) throw new Error("--attestations expects a path to an attestations JSON file");
       attestationsPath = value;
+    }
+    else if (arg === "--scorecards" || arg.startsWith("--scorecards=")) {
+      const value = arg === "--scorecards" ? (argv[++i] ?? "") : arg.slice("--scorecards=".length);
+      if (value.length === 0) throw new Error("--scorecards expects a path to a scorecards JSON file");
+      scorecardsPath = value;
     }
     else if (arg === "--baseline" || arg === "--write-baseline") {
       const value = argv[++i] ?? "";
@@ -358,6 +371,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (writeVexPath !== undefined && (epssPath !== undefined || kevPath !== undefined)) {
     throw new Error("--write-vex cannot be combined with --epss/--kev; draft first, then prioritize with --vex");
   }
+  if (scorecardsPath !== undefined && format !== "human") {
+    throw new Error("--scorecards is a human-report gate; it cannot be combined with --format json/sarif");
+  }
+  if (scorecardsPath !== undefined && sbom) {
+    throw new Error("--scorecards cannot be combined with --sbom; choose one export");
+  }
+  if (scorecardsPath !== undefined && (baselinePath !== undefined || writeBaselinePath !== undefined)) {
+    throw new Error("--scorecards cannot be combined with --baseline/--write-baseline in the CLI; compose them in the library");
+  }
   if (writeBaselinePath !== undefined && format === "sarif") {
     throw new Error("--write-baseline cannot be combined with --format sarif; write the baseline first, then export SARIF against it with --baseline");
   }
@@ -373,6 +395,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (vexPath !== undefined) parsed.vexPath = vexPath;
   if (writeVexPath !== undefined) parsed.writeVexPath = writeVexPath;
   if (vexAuthor !== undefined) parsed.vexAuthor = vexAuthor;
+  if (scorecardsPath !== undefined) parsed.scorecardsPath = scorecardsPath;
   if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
@@ -380,7 +403,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--vex vex.json] [--write-vex vex.json --vex-author name] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--vex vex.json] [--write-vex vex.json --vex-author name] [--scorecards scorecards.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Repository-relative lockfile URI for SARIF locations: the scanned
@@ -478,6 +501,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     // Malformed VEX fails closed (exit 2 via catch) before any report
     // prints: a broken suppression file never reads as "all suppressed".
     const vexStatements = args.vexPath !== undefined ? parseVexStatements(readJson(args.vexPath)) : undefined;
+    // Malformed scorecards fail closed (exit 2 via catch) before any
+    // report prints: a broken posture file never reads as "all pass".
+    const scorecardFile =
+      args.scorecardsPath !== undefined ? parseScorecardFile(readJson(args.scorecardsPath)) : undefined;
     if (args.attestationsPath !== undefined) {
       // Malformed attestation files fail closed (exit 2 via catch).
       input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
@@ -638,10 +665,38 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           : prioritized,
       )}\n`;
     }
+    let scorecardExit = 0;
+    let scorecardSection = "";
+    if (scorecardFile !== undefined) {
+      const entries = parseLockfile(input.lockfile);
+      const unique = [...new Map(entries.map((e) => [e.name, e])).values()];
+      const gate = evaluateScorecards(
+        unique.map((e) => {
+          const installed = input.installedPackages?.[e.name] as
+            | { repository?: { url?: string } | string }
+            | undefined;
+          const repository =
+            typeof installed?.repository === "string"
+              ? installed.repository
+              : installed?.repository?.url;
+          return {
+            name: e.name,
+            ...(e.version !== undefined ? { version: e.version } : {}),
+            ...(repository !== undefined ? { repository } : {}),
+          };
+        }),
+        scorecardFile.entries,
+        scorecardFile.policy,
+        io.now ? { now: io.now } : {},
+      );
+      scorecardSection = `${renderScorecardGate(gate)}\n`;
+      scorecardExit = exitCodeForScorecardGate(gate);
+    }
     io.stdout(
       `${reportText}\n` +
         vexSection +
         queueSection +
+        scorecardSection +
         (args.upgradePlan ? `${upgradePlanSection(input, report)}\n` : ""),
     );
     if (vexEvaluation !== undefined) {
@@ -663,9 +718,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             ),
         ),
       };
-      return exitCodeFor(gatedReport, args.failOn);
+      return Math.max(exitCodeFor(gatedReport, args.failOn), scorecardExit);
     }
-    return exitCodeFor(report, args.failOn);
+    return Math.max(exitCodeFor(report, args.failOn), scorecardExit);
   } catch (err) {
     io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);
     return 2;
