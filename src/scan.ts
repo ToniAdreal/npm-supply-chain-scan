@@ -19,6 +19,10 @@ import {
   type DependencyPathExplanation,
 } from "./paths.js";
 import {
+  checkPrebuiltBinaries,
+  parseTarballInventories,
+} from "./binaries.js";
+import {
   checkDependencyConfusion,
   parseNpmrc,
   type DependencyConfusionPolicy,
@@ -55,7 +59,11 @@ export type RuleId =
   | "attestation-identity-mismatch"
   | "dependency-confusion"
   | "private-registry-unpinned"
-  | "private-registry-mismatch";
+  | "private-registry-mismatch"
+  | "bundled-binary"
+  | "binary-without-source"
+  | "binary-download"
+  | "binary-exempted";
 
 export interface Finding {
   ruleId: RuleId;
@@ -165,6 +173,15 @@ export interface ScanInput {
    * findings. Ignored unless `options.dependencyConfusion` is set.
    */
   npmrc?: string;
+  /**
+   * Caller-supplied tarball inventories (file lists with optional magic
+   * bytes, install-script text, attestation state, and per-file binary
+   * exemptions), judged for prebuilt binaries and install-time binary
+   * downloads (see binaries.ts). Inventories naming packages absent
+   * from the lockfile, or a version other than the locked one, fail
+   * closed: a stale inventory must not scan ungated.
+   */
+  tarballInventories?: unknown;
   options?: ScanOptions;
 }
 
@@ -631,6 +648,33 @@ export function scanProject(input: ScanInput): ScanReport {
       seen.add(key);
       findings.push(f);
     }
+  }
+
+  // Rule: prebuilt binaries / install-time binary downloads in supplied
+  // tarball inventories (binaries.ts). Exemptions and the attestation
+  // downgrade are judged inside checkPrebuiltBinaries, in that order;
+  // VEX never suppresses these findings (it judges advisory matches).
+  if (input.tarballInventories !== undefined) {
+    const parsed = parseTarballInventories(input.tarballInventories);
+    if (input.lockfile !== undefined) {
+      for (const inventory of parsed.inventories) {
+        const entry = byName.get(inventory.packageName);
+        if (entry === undefined) {
+          fail(`tarball inventory supplied for "${inventory.packageName}", which is not in the lockfile`);
+        }
+        if (
+          inventory.version !== undefined &&
+          entry.version !== undefined &&
+          inventory.version !== entry.version
+        ) {
+          fail(
+            `tarball inventory for "${inventory.packageName}" is version ${inventory.version}, ` +
+              `but the lockfile locks ${entry.version}; a stale inventory must not scan ungated`,
+          );
+        }
+      }
+    }
+    for (const f of checkPrebuiltBinaries(parsed, { now })) findings.push(f);
   }
 
   // Rule: package.json declares a dependency the lockfile does not contain.

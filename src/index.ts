@@ -196,3 +196,16 @@ export {
   type ScorecardViolationCode,
   type ScorecardWaiver,
 } from "./scorecard.js";
+export {
+  checkPrebuiltBinaries,
+  classifyTarballFile,
+  parseTarballInventories,
+  type BinaryClassification,
+  type BinaryExemption,
+  type BinaryFinding,
+  type BinaryRuleId,
+  type CheckBinariesOptions,
+  type TarballFile,
+  type TarballInventoriesFile,
+  type TarballInventory,
+} from "./binaries.js";

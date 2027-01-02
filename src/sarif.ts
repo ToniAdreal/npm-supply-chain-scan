@@ -243,6 +243,38 @@ const RULE_CATALOG: Record<RuleId, RuleMeta> = {
     defaultLevel: "warning",
     tags: ["security", "supply-chain", "dependency-confusion"],
   },
+  "bundled-binary": {
+    name: "BundledBinary",
+    shortDescription: "Tarball ships a prebuilt binary artifact",
+    fullDescription:
+      "A caller-supplied tarball inventory lists a native executable, shared library, Node addon, or WebAssembly module (BUNDLED_BINARY), detected by extension or declared magic bytes. Opaque binaries bypass source review; magic bytes behind a non-binary name gate high as a disguised binary.",
+    defaultLevel: "warning",
+    tags: ["security", "supply-chain", "binary-transparency"],
+  },
+  "binary-without-source": {
+    name: "BinaryWithoutSource",
+    shortDescription: "Prebuilt binaries ship with no corresponding native source",
+    fullDescription:
+      "The tarball inventory contains prebuilt binaries but no native source (.c/.cc/.cpp/.h/.rs/.go or binding.gyp), so nothing in the package shows what the binaries were built from.",
+    defaultLevel: "error",
+    tags: ["security", "supply-chain", "binary-transparency"],
+  },
+  "binary-download": {
+    name: "BinaryDownload",
+    shortDescription: "Install script downloads code from an external URL",
+    fullDescription:
+      "An install-lifecycle script references an external download URL (BINARY_DOWNLOAD). Downloaded bytes were never in the tarball and are outside the lockfile integrity hash; plain HTTP or no named checksum verification gates high.",
+    defaultLevel: "error",
+    tags: ["security", "supply-chain", "install-script"],
+  },
+  "binary-exempted": {
+    name: "BinaryExempted",
+    shortDescription: "Bundled binary covered by a named, unexpired exemption",
+    fullDescription:
+      "A bundled binary is covered by a per-file exemption naming its justification, author, and expiry. Recorded at info level so the waiver stays visible; an expired exemption suppresses nothing.",
+    defaultLevel: "none",
+    tags: ["security", "supply-chain", "binary-transparency"],
+  },
 };
 
 export interface SarifRule {

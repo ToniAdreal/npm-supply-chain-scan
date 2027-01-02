@@ -1,6 +1,6 @@
 # npm-supply-chain-scan
 
-A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals, offline DSSE/Sigstore attestation verification, SPDX license-policy checks, and dependency-confusion detection for private scopes.
+A zero-dependency TypeScript CLI that scans an npm project's `package.json` and `package-lock.json` for supply-chain risk signals: install scripts that run code at `npm install` time, typosquats of popular packages, missing source repositories, brand-new packages, single-maintainer packages, missing integrity hashes, and non-registry sources. Optional gates add provenance-attestation signals, offline DSSE/Sigstore attestation verification, SPDX license-policy checks, dependency-confusion detection for private scopes, and prebuilt-binary detection over caller-supplied tarball inventories.
 
 It is a heuristic signal scanner, not a vulnerability database. It does not replace `npm audit`; it answers a different question: "does anything in this dependency tree look like the shape of a supply-chain attack, and what is the evidence?"
 
@@ -10,7 +10,7 @@ Requires Node.js ≥ 20. There are no runtime dependencies.
 
 ```bash
 npm install
-npm test        # 150 tests, all green
+npm test        # 164 tests, all green
 npm run demo    # scans the committed risky fixture and prints the report
 ```
 
@@ -33,6 +33,7 @@ node dist/src/cli.js /path/to/project --advisories osv.json --epss epss.json --k
 node dist/src/cli.js /path/to/project --require-provenance --attestations attestations.json  # verify supplied DSSE bundles offline
 node dist/src/cli.js /path/to/project --private-scope @acme --private-registry https://npm.acme.example  # dependency-confusion gate
 node dist/src/cli.js /path/to/project --scorecards scorecards.json  # OpenSSF Scorecard posture gate
+node dist/src/cli.js /path/to/project --tarball-inventories inventories.json  # prebuilt-binary detection
 ```
 
 Exit codes: `0` when no finding is at or above the `--fail-on` severity (default `high`), `1` when findings trip the gate, `2` for usage or I/O errors (for example, no `package-lock.json` in the directory). That makes the scanner a one-line CI gate.
@@ -78,6 +79,10 @@ The same CLI pointed at this repository itself reports `findings: 0` over its 24
 | `dependency-confusion` | high | package under a declared-private scope/name resolves from a public registry host, or `.npmrc` pins a private scope to a public registry | the resolved URL / `.npmrc` mapping, quoted |
 | `private-registry-unpinned` | medium | private scope has no `.npmrc` registry mapping (or unscoped private name) while the default registry is public, so a higher public version would shadow the internal package | the missing mapping and the effective default registry |
 | `private-registry-mismatch` | medium | private package resolves from a host that is neither public nor an expected private registry, has no `resolved` URL, or its scope is pinned to an unexpected host | the resolved URL / mapping and the expected hosts |
+| `bundled-binary` | medium (high when magic bytes hide behind a non-binary name) | caller-supplied tarball inventory lists a native executable, shared library, Node addon, or wasm module (`BUNDLED_BINARY`) | path, size, and extension/magic classification |
+| `binary-without-source` | high | binaries ship with no native source (`.c`/`.cc`/`.cpp`/`.h`/`.rs`/`.go`/`binding.gyp`) in the inventory | the binary paths and the missing source kinds |
+| `binary-download` | high (plain HTTP or no checksum named) / medium (HTTPS with checksum named) | install-lifecycle script references an external download URL (`BINARY_DOWNLOAD`) | script name, URLs, download tool, checksum state |
+| `binary-exempted` | info | a bundled binary is covered by a named, unexpired per-file exemption | justification, author, and expiry of the waiver |
 | `known-vulnerability` | high (medium/low when the advisory labels itself MODERATE/LOW) | locked version falls inside a caller-supplied OSV advisory range (`--advisories osv.json`) | advisory id and aliases, affected span, fixed version, reference URL |
 
 Every finding carries an `evidence` string quoting the concrete input that triggered it, so a human can re-check the signal instead of trusting the tool.
@@ -336,6 +341,30 @@ Naive edit-distance matching false-positives constantly, so the matcher refuses 
 - the name is scoped and the scope does not match a scoped popular target (`@types/node` is never compared with unscoped names, while `@types/nod` still flags against `@types/node`);
 - candidate and target differ in their first character (`fine` is distance 2 from `vite`, and is not a typosquat of it).
 
+## Prebuilt-binary detection
+
+`--tarball-inventories inventories.json` (or `tarballInventories` in the library input) judges tarball file lists the caller recorded from the published packages — paths, sizes, optional leading magic bytes as hex, install-script text, and attestation state — because source review stops at an opaque binary. A bundled native executable, shared library (versioned `.so.N` included), Node addon, or WebAssembly module is `bundled-binary` (`BUNDLED_BINARY`, medium), detected by extension or by magic bytes (ELF, PE/MZ, Mach-O, wasm); magic wins over the name, so an ELF hiding behind a `.js` filename gates high as a disguised binary, while `.bin` shims are deliberately not flagged. Binaries with no native source (`.c`/`.cc`/`.cpp`/`.h`/`.rs`/`.go`/`binding.gyp`) anywhere in the inventory escalate to `binary-without-source` (high): a JS loader is not source for the binary it loads. An install-lifecycle script referencing an external download URL is `binary-download` (`BINARY_DOWNLOAD`): plain HTTP, or no checksum verification named in the script, gates high; HTTPS with a checksum named gates medium, since the bytes still arrive outside the lockfile integrity hash.
+
+Downgrades are explicit and named. A caller-declared verified attestation (`attestation: { verified: true }`, e.g. a DSSE bundle the attestation gate already checked) drops each binary finding one severity step and is quoted in the evidence; a merely claimed attestation downgrades nothing, and no attestation downgrades an install-time download, which provenance does not cover. A per-file exemption (`exemptions: [{ package, path, justification, author, expiresAt }]`) suppresses that file's finding and emits an info `binary-exempted` finding naming the waiver, so it stays visible in human, JSON, SARIF, and baseline modes; an expired exemption suppresses nothing and the returning finding names it (`EXEMPTION_EXPIRED`). Combination order is pinned: exemptions first, attestation downgrade second, baseline acceptance last by fingerprint; VEX statements judge advisory matches only and never suppress binary findings. Inventories naming packages absent from the lockfile, or a version other than the locked one, fail closed (exit 2), as do malformed inventories.
+
+Worked example — `native-widget@1.2.3` ships a prebuilt `.node` addon with no native source, and its `postinstall` downloads a tarball. Real output:
+
+```text
+npm-supply-chain-scan: 1 locked package(s) scanned
+findings: 3 (high 2, medium 1, low 0, info 0)
+[HIGH] binary-download native-widget@1.2.3 — BINARY_DOWNLOAD in postinstall script: https://releases.example.com/widget-v1.2.3.tar.gz via node-pre-gyp; HTTPS but no checksum verification named in the script
+    native-widget@1.2.3 downloads code at install time in its postinstall script; those bytes were never in the tarball and are outside the lockfile integrity hash.
+    path: demo > native-widget@1.2.3 (direct dependency) — remediation: native-widget is a direct dependency; upgrade or remove it in package.json
+[HIGH] binary-without-source native-widget@1.2.3 — BUNDLED_BINARY without native source: prebuilds/linux-x64/widget.node; no .c/.cc/.cpp/.h/.rs/.go or binding.gyp in the inventory
+    native-widget@1.2.3 ships prebuilt binaries with no corresponding native source in the tarball, so nothing in the package shows what the binaries were built from.
+    path: demo > native-widget@1.2.3 (direct dependency) — remediation: native-widget is a direct dependency; upgrade or remove it in package.json
+[MEDIUM] bundled-binary native-widget@1.2.3 — BUNDLED_BINARY prebuilds/linux-x64/widget.node, 204800 bytes: Node native addon by extension, magic bytes 7f454c4602010100 confirm ELF
+    native-widget@1.2.3 ships the prebuilt binary prebuilds/linux-x64/widget.node; opaque binaries bypass source review entirely.
+    path: demo > native-widget@1.2.3 (direct dependency) — remediation: native-widget is a direct dependency; upgrade or remove it in package.json
+```
+
+The library exports `parseTarballInventories` / `checkPrebuiltBinaries` / `classifyTarballFile` for embedding.
+
 ## Library use
 
 The scan core is pure: no filesystem or network access, with an injectable clock and metadata fixtures, so it can run in tests or other tooling.
@@ -364,6 +393,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 - The popular-package list is small and hand-curated (~100 names plus 16 scoped). Typosquats of packages outside the list are not detected.
 - Install scripts are flagged, not judged: legitimate packages (native builds, binary downloads) use them too. The finding is a prompt to read the script.
 - The scanner reads manifests; it does not execute install scripts, inspect tarball contents, or verify that a declared repository actually contains the published code.
+- Prebuilt-binary detection judges caller-recorded tarball inventories and magic bytes only: it does not download tarballs, unpack archives, or disassemble binaries, so a clean inventory recorded for a dirty tarball reports clean. `cafebabe` magic is reported as Mach-O fat / Java class because the two share the signature.
 - Dependency-confusion checks cover only declared-private names/scopes and recorded origins (lockfile `resolved` URLs, `.npmrc` registry mappings). Whether a shadowing package exists on the public registry right now needs a network lookup this tool does not do.
 - Malformed manifests fail closed with a named `TypeError` instead of silently scanning nothing.
 - Dependency paths follow the lockfile's recorded declarations (`dependencies` / `optionalDependencies`), not a runtime module-loading graph: `peerDependencies` do not introduce a package and are not edges, and an orphan lock entry is named as such rather than given an invented path.
@@ -381,7 +411,7 @@ The default scan reads only local files: the two manifests plus `node_modules/*/
 
 ```bash
 npm install
-npm test          # builds, then runs node:test suites (135 tests)
+npm test          # builds, then runs node:test suites (164 tests)
 npx tsc --noEmit  # strict typecheck
 npm run demo      # fixture report + CI exit code
 ```

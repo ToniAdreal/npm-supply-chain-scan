@@ -149,6 +149,7 @@ export interface ParsedArgs {
   writeVexPath?: string;
   vexAuthor?: string;
   scorecardsPath?: string;
+  tarballInventoriesPath?: string;
   attestationsPath?: string;
   baselinePath?: string;
   writeBaselinePath?: string;
@@ -176,6 +177,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let writeVexPath: string | undefined;
   let vexAuthor: string | undefined;
   let scorecardsPath: string | undefined;
+  let tarballInventoriesPath: string | undefined;
   let attestationsPath: string | undefined;
   let baselinePath: string | undefined;
   let writeBaselinePath: string | undefined;
@@ -249,6 +251,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       else if (flag === "--write-vex") writeVexPath = value;
       else vexAuthor = value;
     }
+    else if (arg === "--tarball-inventories" || arg.startsWith("--tarball-inventories=")) {
+      const value = arg === "--tarball-inventories" ? (argv[++i] ?? "") : arg.slice("--tarball-inventories=".length);
+      if (value.length === 0) throw new Error("--tarball-inventories expects a path to a tarball inventories JSON file");
+      tarballInventoriesPath = value;
+    }
     else if (arg === "--attestations") {
       const value = argv[++i] ?? "";
       if (value.length === 0) throw new Error("--attestations expects a path to an attestations JSON file");
@@ -319,6 +326,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   }
   if (privateRegistries.length > 0 && privateScopes.length === 0 && privatePackages.length === 0) {
     throw new Error("--private-registry needs at least one --private-scope or --private-package to check");
+  }
+  if (sbom && tarballInventoriesPath !== undefined) {
+    throw new Error("--sbom cannot be combined with --tarball-inventories; binary findings do not gate SBOM export");
   }
   if (sbom && attestationsPath !== undefined) {
     throw new Error("--sbom cannot be combined with --attestations; attestation findings do not gate SBOM export");
@@ -396,6 +406,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (writeVexPath !== undefined) parsed.writeVexPath = writeVexPath;
   if (vexAuthor !== undefined) parsed.vexAuthor = vexAuthor;
   if (scorecardsPath !== undefined) parsed.scorecardsPath = scorecardsPath;
+  if (tarballInventoriesPath !== undefined) parsed.tarballInventoriesPath = tarballInventoriesPath;
   if (attestationsPath !== undefined) parsed.attestationsPath = attestationsPath;
   if (baselinePath !== undefined) parsed.baselinePath = baselinePath;
   if (writeBaselinePath !== undefined) parsed.writeBaselinePath = writeBaselinePath;
@@ -403,7 +414,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 export const USAGE =
-  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--vex vex.json] [--write-vex vex.json --vex-author name] [--scorecards scorecards.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
+  "usage: npm-supply-chain-scan [dir] [--json] [--format human|json|sarif] [--online] [--fail-on high|medium|low|info] [--policy policy.json] [--require-provenance] [--sbom] [--upgrade-plan] [--baseline baseline.json] [--write-baseline baseline.json]  [--advisories osv.json] [--epss epss.json] [--kev kev.json] [--vex vex.json] [--write-vex vex.json --vex-author name] [--scorecards scorecards.json] [--tarball-inventories inventories.json] [--attestations attestations.json] [--private-scope @scope]... [--private-package name]... [--private-registry url]... [--npmrc path]";
 
 /**
  * Repository-relative lockfile URI for SARIF locations: the scanned
@@ -505,6 +516,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     // report prints: a broken posture file never reads as "all pass".
     const scorecardFile =
       args.scorecardsPath !== undefined ? parseScorecardFile(readJson(args.scorecardsPath)) : undefined;
+    if (args.tarballInventoriesPath !== undefined) {
+      // Malformed inventories fail closed in scanProject (exit 2).
+      input.tarballInventories = readJson(args.tarballInventoriesPath);
+    }
     if (args.attestationsPath !== undefined) {
       // Malformed attestation files fail closed (exit 2 via catch).
       input.attestations = parseAttestationsFile(readJson(args.attestationsPath));
